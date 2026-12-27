@@ -1,0 +1,3 @@
+1 24 "app.manifest"
+104 RCDATA "settings.xml"
+105 RCDATA "../../third_party/webview2/WebView2Loader.dll"

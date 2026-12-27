@@ -1,0 +1,37 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        toolchain: [mingw, ucrt64]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.toolchain == 'ucrt64' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.toolchain == 'ucrt64'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - run: gcc --version && sh build.sh
+  collector:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+      - run: clang -O2 -Wall -Wextra -Werror src/mac/collect.c -o "$RUNNER_TEMP/collect"

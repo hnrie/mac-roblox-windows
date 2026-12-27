@@ -1,0 +1,9 @@
+build/
+dist/
+*.exe
+*.log
+
+mac-native-data/
+macdata/
+macfiles/
+Users/

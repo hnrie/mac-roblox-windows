@@ -1,0 +1,93 @@
+name: watch
+
+on:
+  schedule:
+    - cron: '3-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: read
+    outputs:
+      list: ${{ steps.find.outputs.list }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          list='[]'
+          have() { [ "$(gh release view "$1" --json isDraft --jq .isDraft 2> /dev/null)" = false ]; }
+          promote() {
+            have "mac-$1-beta" || return 1
+            body=$(gh release view "mac-$1-beta" --json body --jq .body 2> /dev/null) || return 1
+            grep -qF '**passed**' <<<"$body" && grep -qF "$2" <<<"$body" || return 1
+            gh release download "mac-$1-beta" -p "RobloxMac-beta-$1.7z" -D promoted || return 1
+            mv "promoted/RobloxMac-beta-$1.7z" "promoted/RobloxMac-live-$1.7z"
+            sed 's/(beta,/(live,/; s/RobloxMac-beta-/RobloxMac-live-/g' <<<"$body" > notes.md
+            gh release create "mac-$1-live" "promoted/RobloxMac-live-$1.7z" --title "Roblox Mac $1 (live)" \
+              --notes-file notes.md --latest=true
+          }
+          blocked=$(gh issue list --state open --limit 200 --json title --jq '.[].title')
+          add() {
+            case "$2$3" in *[!a-zA-Z0-9.-]*) return ;; esac
+            grep -qxF "Release failed: Roblox $2 ($1)" <<<"$blocked" && return
+            if ! have "mac-$2-$1" &&
+              curl -fsSI --retry 3 "https://setup-aws.rbxcdn.com/mac/$3-RobloxPlayer.zip" > /dev/null; then
+              list=$(jq -c --arg c "$1" --arg v "$2" --arg u "$3" '. + [{channel: $c, version: $v, upload: $u}]' <<<"$list")
+            fi
+          }
+          data=$(curl -fsS --retry 3 --max-time 30 -A WEAO-3PService https://weao.xyz/api/versions/current || echo '{}')
+          jq -e . <<<"$data" > /dev/null 2>&1 || data='{}'
+          upload=$(jq -r '.Mac // empty' <<<"$data")
+          version=$(jq -r '.MacResponse.version // empty' <<<"$data")
+          if [ -z "$upload" ] || [ -z "$version" ]; then
+            data=$(curl -fsS --retry 3 --max-time 30 https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer)
+            upload=$(jq -er .clientVersionUpload <<<"$data")
+            version=$(jq -er .version <<<"$data")
+          fi
+          echo "live $version $upload"
+          case "$version$upload" in *[!a-zA-Z0-9.-]*) echo "::error::unexpected version text"; exit 1 ;; esac
+          if ! have "mac-$version-live"; then
+            promote "$version" "$upload" || add live "$version" "$upload"
+          fi
+          data=$(curl -fsS --retry 3 --max-time 30 -A WEAO-3PService https://weao.xyz/api/versions/future || echo '{}')
+          jq -e . <<<"$data" > /dev/null 2>&1 || data='{}'
+          next=$(jq -r '.Mac // empty' <<<"$data")
+          nextversion=$(jq -r '.MacResponse.version // empty' <<<"$data")
+          if [ -n "$next" ] && [ -n "$nextversion" ] && [ "$next" != "$upload" ] &&
+            [ "$nextversion" != "$version" ] &&
+            [ "$(printf '%s\n%s\n' "$version" "$nextversion" | sort -V | tail -n 1)" = "$nextversion" ]; then
+            echo "beta $nextversion $next"
+            add beta "$nextversion" "$next"
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: detect
+    if: needs.detect.outputs.list != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.list) }}
+    uses: ./.github/workflows/release.yml
+    with:
+      channel: ${{ matrix.channel }}
+      version: ${{ matrix.version }}
+      upload: ${{ matrix.upload }}
+    secrets: inherit
+    permissions:
+      contents: write
+      actions: write
+      issues: write

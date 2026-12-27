@@ -1,0 +1,234 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [live, beta]
+        default: live
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      upload:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  MSYS2_ARG_CONV_EXCL: '-p'
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.pick.outputs.channel }}
+      version: ${{ steps.pick.outputs.version }}
+      upload: ${{ steps.pick.outputs.upload }}
+    steps:
+      - id: pick
+        env:
+          CHANNEL: ${{ inputs.channel || 'live' }}
+          VERSION: ${{ inputs.version }}
+          UPLOAD: ${{ inputs.upload }}
+          PACKKEY: ${{ secrets.PACKKEY }}
+          MACKEY: ${{ secrets.MACKEY }}
+        run: |
+          if [ -z "$PACKKEY" ] || [ -z "$MACKEY" ]; then
+            echo "::error::set the PACKKEY and MACKEY repository secrets first"
+            exit 1
+          fi
+          if [ -z "$UPLOAD" ]; then
+            kind=current
+            [ "$CHANNEL" = beta ] && kind=future
+            data=$(curl -fsS --retry 3 --max-time 30 -A WEAO-3PService "https://weao.xyz/api/versions/$kind")
+            UPLOAD=$(jq -er .Mac <<<"$data")
+            VERSION=$(jq -er .MacResponse.version <<<"$data")
+            if [ "$CHANNEL" = beta ]; then
+              live=$(curl -fsS --retry 3 --max-time 30 -A WEAO-3PService https://weao.xyz/api/versions/current | jq -er .Mac)
+              if [ "$UPLOAD" = "$live" ]; then
+                echo "::error::there is no version ahead of LIVE right now"
+                exit 1
+              fi
+            fi
+          fi
+          case "$UPLOAD$VERSION" in *[!a-zA-Z0-9.-]*) echo "::error::unexpected version text"; exit 1;; esac
+          {
+            echo "channel=$CHANNEL"
+            echo "version=$VERSION"
+            echo "upload=$UPLOAD"
+          } >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: pick
+    runs-on: macos-26-intel
+    outputs:
+      artifact: ${{ steps.send.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: clang -O2 -Wall src/mac/collect.c -o "$RUNNER_TEMP/collect"
+      - run: '"$RUNNER_TEMP/collect" "$RUNNER_TEMP/macfiles"'
+      - run: cd "$RUNNER_TEMP/macfiles/root" && du -m -d 4 . | sort -rn | head -n 60
+      - env:
+          MACKEY: ${{ secrets.MACKEY }}
+        run: |
+          cd "$RUNNER_TEMP"
+          7z a -t7z -mx=1 -mhe=on -p"$MACKEY" macfiles.7z macfiles > /dev/null
+          ls -l macfiles.7z
+      - id: send
+        uses: actions/upload-artifact@v7
+        with:
+          name: macfiles-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
+          path: ${{ runner.temp }}/macfiles.7z
+          retention-days: 1
+          compression-level: 0
+
+  build:
+    needs: [pick, mac]
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      actions: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      CHANNEL: ${{ needs.pick.outputs.channel }}
+      VERSION: ${{ needs.pick.outputs.version }}
+      UPLOAD: ${{ needs.pick.outputs.upload }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: macfiles-${{ env.CHANNEL }}-${{ env.VERSION }}
+          path: ${{ runner.temp }}
+      - env:
+          MACKEY: ${{ secrets.MACKEY }}
+        run: |
+          cd "$RUNNER_TEMP"
+          7z x -y -p"$MACKEY" macfiles.7z > /dev/null
+          rm macfiles.7z
+      - run: sh build.sh
+      - run: ./build/RobloxTest.exe --pack "$RUNNER_TEMP/macfiles" build/Roblox.exe "dist/Roblox Mac.exe" "$UPLOAD" "$CHANNEL"
+      - env:
+          PACKKEY: ${{ secrets.PACKKEY }}
+        run: |
+          rm -rf "$RUNNER_TEMP/macfiles"
+          cd dist
+          7z a -t7z -mx=9 -m0=lzma2 -md=256m -mfb=273 -ms=on -mmt=on -mhe=on -p"$PACKKEY" \
+            "RobloxMac-$CHANNEL-$VERSION.7z" "Roblox Mac.exe"
+          cp ../build/RobloxTest.exe .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ env.CHANNEL }}-${{ env.VERSION }}
+          path: |
+            dist/RobloxMac-*.7z
+            dist/RobloxTest.exe
+          retention-days: 1
+          compression-level: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.mac.outputs.artifact }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+
+  test:
+    needs: [pick, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
+      - env:
+          PACKKEY: ${{ secrets.PACKKEY }}
+        run: 7z x -y -p"$PACKKEY" RobloxMac-*.7z > /dev/null
+      - run: ./RobloxTest.exe --test "Roblox Mac.exe" "screen-${{ matrix.os }}.png"
+      - if: failure()
+        run: cp "$LOCALAPPDATA/MacRoblox/macload.log" macload.log
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}-${{ matrix.os }}
+          path: macload.log
+          retention-days: 5
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screen-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}-${{ matrix.os }}
+          path: screen-*.png
+          retention-days: 30
+          if-no-files-found: ignore
+
+  publish:
+    needs: [pick, build, test]
+    if: ${{ !cancelled() && needs.test.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ needs.pick.outputs.channel }}
+      VERSION: ${{ needs.pick.outputs.version }}
+      UPLOAD: ${{ needs.pick.outputs.upload }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-${{ env.CHANNEL }}-${{ env.VERSION }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: screen-${{ env.CHANNEL }}-${{ env.VERSION }}-*
+          path: screens
+          merge-multiple: true
+      - run: |
+          tag="mac-$VERSION-$CHANNEL"
+          latest=false
+          [ "$CHANNEL" = live ] && latest=true
+          {
+            echo "Roblox $VERSION for Mac ($CHANNEL, \`$UPLOAD\`) packed into one Windows program."
+            echo
+            echo "Open \`RobloxMac-$CHANNEL-$VERSION.7z\` with 7-Zip and the release password, then run \`Roblox Mac.exe\`."
+            echo
+            echo "Start test on Windows Server 2022 and 2025: **passed** ([run]($RUN))."
+          } > notes.md
+          files=(RobloxMac-*.7z)
+          for screen in screens/*.png; do [ -f "$screen" ] && files+=("$screen"); done
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+            gh release edit "$tag" --notes-file notes.md --draft=false --latest="$latest"
+          else
+            gh release create "$tag" "${files[@]}" --title "Roblox Mac $VERSION ($CHANNEL)" --notes-file notes.md --latest="$latest"
+          fi
+
+  report:
+    needs: [pick, mac, build, test, publish]
+    if: ${{ !cancelled() && (needs.mac.result == 'failure' || needs.build.result == 'failure' || needs.test.result == 'failure' || needs.publish.result == 'failure') && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: 'Release failed: Roblox ${{ needs.pick.outputs.version }} (${{ needs.pick.outputs.channel }})'
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          if ! gh issue list --state open --limit 200 --json title --jq '.[].title' | grep -qxF "$TITLE"; then
+            printf '%s\n\n%s\n' "The automatic release failed: $RUN" \
+              "Close this issue to try again, or run the release workflow by hand." > body.md
+            gh issue create --title "$TITLE" --body-file body.md
+          fi
