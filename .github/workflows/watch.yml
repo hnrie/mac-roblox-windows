@@ -32,10 +32,10 @@ jobs:
             have "mac-$1-beta" || return 1
             body=$(gh release view "mac-$1-beta" --json body --jq .body 2> /dev/null) || return 1
             grep -qF '**passed**' <<<"$body" && grep -qF "$2" <<<"$body" || return 1
-            gh release download "mac-$1-beta" -p "RobloxMac-beta-$1.7z" -D promoted || return 1
-            mv "promoted/RobloxMac-beta-$1.7z" "promoted/RobloxMac-live-$1.7z"
+            gh release download "mac-$1-beta" -p "RobloxMac-beta-$1.exe" -D promoted || return 1
+            mv "promoted/RobloxMac-beta-$1.exe" "promoted/RobloxMac-live-$1.exe"
             sed 's/(beta,/(live,/; s/RobloxMac-beta-/RobloxMac-live-/g' <<<"$body" > notes.md
-            gh release create "mac-$1-live" "promoted/RobloxMac-live-$1.7z" --title "Roblox Mac $1 (live)" \
+            gh release create "mac-$1-live" "promoted/RobloxMac-live-$1.exe" --title "Roblox Mac $1 (live)" \
               --notes-file notes.md --latest=true
           }
           blocked=$(gh issue list --state open --limit 200 --json title --jq '.[].title')

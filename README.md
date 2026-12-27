@@ -16,9 +16,7 @@ Needs Windows 10 version 1803 or newer.
 | `live` | the version Roblox ships right now |
 | `beta` | the next version, as soon as it can be downloaded and before it goes live |
 
-Each release holds `RobloxMac-<channel>-<version>.7z`. Open it with [7-Zip](https://www.7-zip.org) and the release
-password, then run `Roblox Mac.exe`. It contains Apple's and Roblox's files, which is why it is locked. Do not publish
-them or the password.
+Each release holds `RobloxMac-<channel>-<version>.exe`. Download it and run it. It contains Apple's and Roblox's files.
 
 Only builds that start on Windows Server 2022 and 2025 are released. A build that fails opens an issue instead, and is
 tried again once that issue is closed.
@@ -69,8 +67,7 @@ Roblox version, and `beta` after it to keep a preview build from being replaced 
 | `watch` | looks every 5 minutes (GitHub may run it late) for a new Mac version of Roblox and releases it; a beta that passed its test is published as live without rebuilding |
 | `release` | collects the Mac files, makes `Roblox Mac.exe`, tests it and publishes the release |
 
-The repository needs two secrets: `PACKKEY`, the release password, and `MACKEY`, any long random text that locks the Mac
-files while they move between machines. GitHub switches scheduled workflows off after 60 days without a commit; turn
+GitHub switches scheduled workflows off after 60 days without a commit; turn
 `watch` on again in the Actions tab when that happens.
 
 ## Where things are

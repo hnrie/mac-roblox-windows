@@ -38,13 +38,7 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'live' }}
           VERSION: ${{ inputs.version }}
           UPLOAD: ${{ inputs.upload }}
-          PACKKEY: ${{ secrets.PACKKEY }}
-          MACKEY: ${{ secrets.MACKEY }}
         run: |
-          if [ -z "$PACKKEY" ] || [ -z "$MACKEY" ]; then
-            echo "::error::set the PACKKEY and MACKEY repository secrets first"
-            exit 1
-          fi
           if [ -z "$UPLOAD" ]; then
             kind=current
             [ "$CHANNEL" = beta ] && kind=future
@@ -76,19 +70,13 @@ jobs:
       - run: clang -O2 -Wall src/mac/collect.c -o "$RUNNER_TEMP/collect"
       - run: '"$RUNNER_TEMP/collect" "$RUNNER_TEMP/macfiles"'
       - run: cd "$RUNNER_TEMP/macfiles/root" && du -m -d 4 . | sort -rn | head -n 60
-      - env:
-          MACKEY: ${{ secrets.MACKEY }}
-        run: |
-          cd "$RUNNER_TEMP"
-          7z a -t7z -mx=1 -mhe=on -p"$MACKEY" macfiles.7z macfiles > /dev/null
-          ls -l macfiles.7z
       - id: send
         uses: actions/upload-artifact@v7
         with:
           name: macfiles-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
-          path: ${{ runner.temp }}/macfiles.7z
+          path: ${{ runner.temp }}/macfiles
+          include-hidden-files: true
           retention-days: 1
-          compression-level: 0
 
   build:
     needs: [pick, mac]
@@ -108,28 +96,15 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: macfiles-${{ env.CHANNEL }}-${{ env.VERSION }}
-          path: ${{ runner.temp }}
-      - env:
-          MACKEY: ${{ secrets.MACKEY }}
-        run: |
-          cd "$RUNNER_TEMP"
-          7z x -y -p"$MACKEY" macfiles.7z > /dev/null
-          rm macfiles.7z
+          path: ${{ runner.temp }}/macfiles
       - run: sh build.sh
-      - run: ./build/RobloxTest.exe --pack "$RUNNER_TEMP/macfiles" build/Roblox.exe "dist/Roblox Mac.exe" "$UPLOAD" "$CHANNEL"
-      - env:
-          PACKKEY: ${{ secrets.PACKKEY }}
-        run: |
-          rm -rf "$RUNNER_TEMP/macfiles"
-          cd dist
-          7z a -t7z -mx=9 -m0=lzma2 -md=256m -mfb=273 -ms=on -mmt=on -mhe=on -p"$PACKKEY" \
-            "RobloxMac-$CHANNEL-$VERSION.7z" "Roblox Mac.exe"
-          cp ../build/RobloxTest.exe .
+      - run: ./build/RobloxTest.exe --pack "$RUNNER_TEMP/macfiles" build/Roblox.exe "dist/RobloxMac-$CHANNEL-$VERSION.exe" "$UPLOAD" "$CHANNEL"
+      - run: cp build/RobloxTest.exe dist/
       - uses: actions/upload-artifact@v7
         with:
           name: build-${{ env.CHANNEL }}-${{ env.VERSION }}
           path: |
-            dist/RobloxMac-*.7z
+            dist/RobloxMac-*.exe
             dist/RobloxTest.exe
           retention-days: 1
           compression-level: 0
@@ -152,10 +127,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: build-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
-      - env:
-          PACKKEY: ${{ secrets.PACKKEY }}
-        run: 7z x -y -p"$PACKKEY" RobloxMac-*.7z > /dev/null
-      - run: ./RobloxTest.exe --test "Roblox Mac.exe" "screen-${{ matrix.os }}.png"
+      - run: ./RobloxTest.exe --test RobloxMac-*.exe "screen-${{ matrix.os }}.png"
       - if: failure()
         run: cp "$LOCALAPPDATA/MacRoblox/macload.log" macload.log
       - if: failure()
@@ -201,11 +173,11 @@ jobs:
           {
             echo "Roblox $VERSION for Mac ($CHANNEL, \`$UPLOAD\`) packed into one Windows program."
             echo
-            echo "Open \`RobloxMac-$CHANNEL-$VERSION.7z\` with 7-Zip and the release password, then run \`Roblox Mac.exe\`."
+            echo "Download and run \`RobloxMac-$CHANNEL-$VERSION.exe\`."
             echo
             echo "Start test on Windows Server 2022 and 2025: **passed** ([run]($RUN))."
           } > notes.md
-          files=(RobloxMac-*.7z)
+          files=(RobloxMac-*.exe)
           for screen in screens/*.png; do [ -f "$screen" ] && files+=("$screen"); done
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
