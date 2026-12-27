@@ -4,7 +4,9 @@
 #include "functions.h"
 #include "app.h"
 
-static DWORD g_thread_data_slot = TLS_OUT_OF_INDEXES;
+_Static_assert(offsetof(CONTEXT, EFlags) == 0x44 && offsetof(CONTEXT, Rax) == 0x78 && offsetof(CONTEXT, Rip) == 0xF8 &&
+                   offsetof(CONTEXT, Xmm0) == 0x1A0 && sizeof(CONTEXT) == 0x4D0,
+               "syscallentry expects this CONTEXT layout");
 int g_process_id;
 static volatile LONG g_is_crashing;
 
@@ -19,12 +21,33 @@ static inline void write_fs_base(uint64_t value) {
 }
 
 void *get_thread_data(void) {
-    return TlsGetValue(g_thread_data_slot);
+    return TlsGetValue(tlsindex(0));
 }
 
 void set_thread_data(void *base) {
-    TlsSetValue(g_thread_data_slot, base);
+    TlsSetValue(tlsindex(0), base);
     write_fs_base((uint64_t)base);
+}
+
+static void *sparedata(void) {
+    return (uint8_t *)VirtualAlloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) + 0x8000;
+}
+
+static int fixthunk(CONTEXT *registers) {
+    uint8_t *bytes = (uint8_t *)registers->Rip;
+    int32_t offset = 0x1480 + (int32_t)tlsindex(0) * 8;
+    if (!intrampoline(registers->Rip) || TlsGetValue(tlsindex(0))) {
+        return 0;
+    }
+    for (int i = 0; i < 64; i++, bytes--) {
+        if (bytes[0] == 0x65 && (bytes[1] & 0xFB) == 0x48 && bytes[2] == 0x8B && (bytes[3] & 0xC7) == 0x04 &&
+            bytes[4] == 0x25 && !memcmp(bytes + 5, &offset, 4)) {
+            set_thread_data(sparedata());
+            registers->Rip = (uint64_t)bytes;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int has_fs_prefix(const uint8_t *instruction) {
@@ -60,8 +83,7 @@ static const char *syscall_class_name(uint64_t rax) {
     return "?";
 }
 
-volatile LONG64 g_thread_data_repairs, g_page_faults, g_bsd_call_counts[600], g_mach_call_counts[128];
-static uint64_t g_syscall_count;
+volatile LONG64 g_thread_data_repairs, g_page_faults;
 static __thread char g_last_call[160] = "(nothing)";
 
 static int g_traced_syscall = -1;
@@ -82,7 +104,7 @@ void print_stack(uint64_t rip, uint64_t frame_pointer, int max) {
     }
 }
 
-static void dispatch_syscall(CONTEXT *registers) {
+static int dispatch_syscall(CONTEXT *registers) {
     SyscallArgs args;
     memset(&args, 0, sizeof args);
     args.context = registers;
@@ -103,7 +125,6 @@ static void dispatch_syscall(CONTEXT *registers) {
         memmove(args.a, args.a + 1, 9 * sizeof *args.a);
     }
     uint64_t next = registers->Rip + 2;
-    InterlockedIncrement64((LONG64 *)&g_syscall_count);
     if (g_log_level >= LEVEL_TRACE) {
         snprintf(g_last_call, sizeof g_last_call, "class %llu call %d (%#llx, %#llx, %#llx, %#llx)",
                  (unsigned long long)call_class, count, (unsigned long long)args.a[0], (unsigned long long)args.a[1],
@@ -116,9 +137,9 @@ static void dispatch_syscall(CONTEXT *registers) {
     self->call_number = count;
     self->call_class = (int)call_class;
     if (call_class == 2 && count < 600) {
-        g_bsd_call_counts[count]++;
+        self->counts[count]++;
     } else if (call_class == 1 && count < 128) {
-        g_mach_call_counts[count]++;
+        self->counts[600 + count]++;
     }
     if (call_class == 2) {
         if (count == g_traced_syscall) {
@@ -128,7 +149,7 @@ static void dispatch_syscall(CONTEXT *registers) {
         self->call_class = previous_class;
         self->call_number = previous_number;
         if (args.registers_replaced) {
-            return;
+            return 1;
         }
         if (value < 0 && value > -4096) {
             registers->Rax = (uint64_t)(-value);
@@ -160,6 +181,7 @@ static void dispatch_syscall(CONTEXT *registers) {
     registers->Rcx = next;
     registers->R11 = registers->EFlags;
     registers->Rip = next;
+    return 0;
 }
 
 static void clear_high_zmm(CONTEXT *registers) {
@@ -169,21 +191,21 @@ static void clear_high_zmm(CONTEXT *registers) {
     }
 }
 
-static void handle_syscall(CONTEXT *registers) {
+int directsyscall(CONTEXT *registers) {
     MacThread *thread = current_thread();
-    CONTEXT *prev = thread->context;
+    CONTEXT *previous = thread->context;
     thread->context = registers;
-    dispatch_syscall(registers);
-    clear_high_zmm(registers);
+    int replaced = dispatch_syscall(registers);
     MemoryBarrier();
     if (thread->suspend_requested && !thread->call_class) {
         park_thread(thread);
     }
-    thread->context = prev;
+    thread->context = previous;
     void *base = get_thread_data();
     if (base) {
         write_fs_base((uint64_t)base);
     }
+    return replaced;
 }
 
 static LONG WINAPI handle_unhandled_exception(EXCEPTION_POINTERS *exception) {
@@ -257,12 +279,16 @@ static LONG CALLBACK handle_exception(EXCEPTION_POINTERS *exception) {
                 g_page_faults++;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            if (record->ExceptionInformation[0] != 8 && fixthunk(registers)) {
+                g_thread_data_repairs++;
+                clear_high_zmm(registers);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if (record->ExceptionInformation[0] != 8 && has_fs_prefix((const uint8_t *)rip)) {
-                void *base = TlsGetValue(g_thread_data_slot);
+                void *base = TlsGetValue(tlsindex(0));
                 if (!base) {
-                    base = VirtualAlloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                    base = (uint8_t *)base + 0x8000;
-                    TlsSetValue(g_thread_data_slot, base);
+                    base = sparedata();
+                    TlsSetValue(tlsindex(0), base);
                 }
                 if (read_fs_base() != (uint64_t)base) {
                     write_fs_base((uint64_t)base);
@@ -281,12 +307,13 @@ static LONG CALLBACK handle_exception(EXCEPTION_POINTERS *exception) {
         case EXCEPTION_ILLEGAL_INSTRUCTION:
             if (((uint8_t *)rip)[0] == 0x0F && ((uint8_t *)rip)[1] == 0x0B &&
                 (is_cache_syscall(rip) || is_app_syscall(rip))) {
-                handle_syscall(registers);
+                directsyscall(registers);
+                clear_high_zmm(registers);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             break;
     }
-    if (is_mac_code(rip) && record->ExceptionCode != 0x406D1388) {
+    if ((is_mac_code(rip) || intrampoline(rip)) && record->ExceptionCode != 0x406D1388) {
         char why[128];
         snprintf(why, sizeof why, "exception %#lx%s", record->ExceptionCode,
                  record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION      ? " (access violation)"
@@ -529,47 +556,36 @@ static DWORD WINAPI loading_libraries_thread(LPVOID context) {
 }
 
 void report_speed(double fps, double worst_ms) {
-    static LONG64 last_bsd[600], last_mach[128], last_repairs, last_faults;
-    static uint64_t started;
-    uint64_t now = GetTickCount64();
+    static uint64_t last[728], started;
+    static LONG64 repairs, faults;
+    uint64_t total[728], now = GetTickCount64();
     double seconds = started ? (now - started) / 1000.0 : 1;
     started = now;
+    sumcalls(total);
     char text[700];
-    int text_length =
+    int length =
         snprintf(text, sizeof text,
                  "speed: %.0f fps (slowest frame %.0f ms), per second: %.0f tsd repairs, %.0f page faults; calls:", fps,
-                 worst_ms, (g_thread_data_repairs - last_repairs) / seconds, (g_page_faults - last_faults) / seconds);
-    last_repairs = g_thread_data_repairs;
-    last_faults = g_page_faults;
+                 worst_ms, (g_thread_data_repairs - repairs) / seconds, (g_page_faults - faults) / seconds);
+    repairs = g_thread_data_repairs;
+    faults = g_page_faults;
     for (int top = 0; top < 9; top++) {
-        LONG64 best = 0;
-        int best_index = 0;
+        uint64_t best = 0;
+        int index = 0;
         for (int i = 0; i < 728; i++) {
-            LONG64 difference =
-                i < 600 ? g_bsd_call_counts[i] - last_bsd[i] : g_mach_call_counts[i - 600] - last_mach[i - 600];
-            if (difference > best) {
-                best = difference;
-                best_index = i;
+            if (total[i] > last[i] && total[i] - last[i] > best) {
+                best = total[i] - last[i];
+                index = i;
             }
         }
         if (!best) {
             break;
         }
-        text_length +=
-            snprintf(text + text_length, sizeof text - text_length, " %s%d=%.0f", best_index < 600 ? "bsd" : "mach",
-                     best_index < 600 ? best_index : best_index - 600, best / seconds);
-        if (best_index < 600) {
-            last_bsd[best_index] = g_bsd_call_counts[best_index];
-        } else {
-            last_mach[best_index - 600] = g_mach_call_counts[best_index - 600];
-        }
+        length += snprintf(text + length, sizeof text - length, " %s%d=%.0f", index < 600 ? "bsd" : "mach",
+                           index < 600 ? index : index - 600, best / seconds);
+        last[index] = total[index];
     }
-    for (int i = 0; i < 600; i++) {
-        last_bsd[i] = g_bsd_call_counts[i];
-    }
-    for (int i = 0; i < 128; i++) {
-        last_mach[i] = g_mach_call_counts[i];
-    }
+    memcpy(last, total, sizeof total);
     LOG_INFO("%s", text);
     log_input_state();
 }
@@ -581,7 +597,7 @@ static DWORD WINAPI watchdog_thread(LPVOID context) {
 }
 
 void start_kernel(void) {
-    g_thread_data_slot = TlsAlloc();
+    tlsindex(0);
     {
         char text[16];
         if (GetEnvironmentVariableA("ROBLOX_TRACE_SYSCALL", text, sizeof text)) {

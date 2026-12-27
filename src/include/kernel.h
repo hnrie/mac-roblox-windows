@@ -178,6 +178,7 @@ typedef struct MacThread {
     int call_number;
     void *workloop;
     uint32_t workloop_flags;
+    uint64_t counts[728];
 } MacThread;
 
 MacThread *current_thread(void);

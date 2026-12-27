@@ -15,41 +15,12 @@ uint64_t find_mac_function(const char *image, const char *symbol) {
     return value;
 }
 
-static struct {
-    uint8_t *p;
-    int used;
-} g_trampoline_pool[32];
-
-static int g_pool_count;
-
-uint8_t *allocate_trampoline(uint64_t near_address) {
-    for (int i = 0; i < g_pool_count; i++) {
-        int64_t distance = (int64_t)((uint64_t)g_trampoline_pool[i].p - near_address);
-        if (distance > -0x70000000ll && distance < 0x70000000ll && g_trampoline_pool[i].used < 0x10000 - 16) {
-            g_trampoline_pool[i].used += 16;
-            return g_trampoline_pool[i].p + g_trampoline_pool[i].used - 16;
-        }
-    }
-    for (uint64_t offset = 0x10000; offset < 0x70000000ull; offset += 0x100000) {
-        for (int direction = -1; direction <= 1; direction += 2) {
-            uint64_t want = (near_address + (uint64_t)(direction * (int64_t)offset)) & ~0xFFFFull;
-            uint8_t *bytes = VirtualAlloc((void *)want, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-            if (bytes) {
-                g_trampoline_pool[g_pool_count].p = bytes;
-                g_trampoline_pool[g_pool_count++].used = 16;
-                return bytes;
-            }
-        }
-    }
-    stop_with_error("no room for hook trampolines near %#llx", (unsigned long long)near_address);
-}
-
 void replace_mac_function(const char *image, const char *symbol, void *replacement) {
     uint8_t *bytes = (uint8_t *)find_mac_function(image, symbol);
     if (!bytes) {
         return;
     }
-    uint8_t *cursor = allocate_trampoline((uint64_t)bytes);
+    uint8_t *cursor = newthunk((uint64_t)bytes, 16);
     static const uint8_t jump_code[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(cursor, jump_code, 6);
     memcpy(cursor + 6, &replacement, 8);

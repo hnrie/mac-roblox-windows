@@ -89,15 +89,26 @@ void patch_kernel_calls(uint8_t *bytes, uint64_t length, const char *what) {
                 k++;
             }
             if ((bytes[k + 1] & 0xC7) == 0x04 && bytes[k + 2] == 0x25 && *(uint32_t *)(bytes + k + 3) < 0x1000) {
-                bytes[i] = 0x64;
+                int size = i && i + 16 <= length && (bytes[i + 1] & 0xFB) == 0x48 &&
+                                   (bytes[i + 2] == 0x8B || bytes[i + 2] == 0x89)
+                               ? jumpgs(bytes + i, bytes + i, 15)
+                               : 0;
+                if (size) {
+                    i += size - 1;
+                } else {
+                    bytes[i] = 0x64;
+                }
                 gs_count++;
             }
         } else if (bytes[i] == 0xB8 && bytes[i + 4] >= 1 && bytes[i + 4] <= 3 && bytes[i + 3] == 0) {
             for (uint64_t k = i + 5; k < i + 12 && k + 2 <= length; k++) {
                 if (bytes[k] == 0x0F && bytes[k + 1] == 0x05 && g_app_syscall_count < 4096) {
-                    bytes[k + 1] = 0x0B;
-                    g_app_syscalls[g_app_syscall_count++] = (uint64_t)(bytes + k);
+                    if (k < 8 || k + 64 > length || !jumpsyscall(bytes + k, bytes + k)) {
+                        bytes[k + 1] = 0x0B;
+                        g_app_syscalls[g_app_syscall_count++] = (uint64_t)(bytes + k);
+                    }
                     syscall_count++;
+                    i = k + 1;
                     break;
                 }
             }

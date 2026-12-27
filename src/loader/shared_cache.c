@@ -665,7 +665,7 @@ static int patch_cpu_number_stub(uint8_t *bytes, uint8_t *run) {
     if (length == 10) {
         result = ((bytes[7] >> 3) & 7) | (bytes[5] == 0x4C ? 8 : 0);
     }
-    uint8_t *code = allocate_trampoline((uint64_t)run), *cursor = allocate_trampoline((uint64_t)run);
+    uint8_t *code = newthunk((uint64_t)run, 16), *cursor = newthunk((uint64_t)run, 16);
     int high_register = result >> 3, low_register = result & 7, k = 0;
     int32_t displacement;
     if (high_register) {
@@ -762,18 +762,36 @@ static uint64_t patchsize(const patch *record, const uint8_t *bytes) {
     return bytes[2] == 0x4C ? 10 : bytes[4] == 0xB8 ? 12 : 8;
 }
 
-static void apply_patch(const patch *record, uint8_t *bytes, long *counts) {
+static int intact(uint64_t unslid) {
+    for (int i = 0; i < g_mapping_count; i++) {
+        if (unslid >= g_mappings[i].address + 16 && unslid + 64 <= g_mappings[i].address + g_mappings[i].size) {
+            return find_gap(unslid - 16) < 0 && find_gap(unslid + 63) < 0;
+        }
+    }
+    return 0;
+}
+
+static void apply_patch(const patch *record, uint8_t *bytes, int direct, long *counts) {
+    uint8_t *run = g_cache_base + (record->address - g_cache_original_base);
     int ok = 0;
     if (record->kind == PATCHGS) {
         if ((ok = *bytes == 0x65)) {
-            *bytes = 0x64;
+            if (direct && jumpgs(bytes, run, 15)) {
+                counts[4]++;
+            } else {
+                *bytes = 0x64;
+            }
         }
     } else if (record->kind == PATCHSYSCALL) {
         if ((ok = bytes[0] == 0x0F && bytes[1] == 0x05)) {
-            bytes[1] = 0x0B;
+            if (direct && jumpsyscall(bytes, run)) {
+                counts[5]++;
+            } else {
+                bytes[1] = 0x0B;
+            }
         }
     } else if (record->kind == PATCHCPU) {
-        ok = patch_cpu_number(bytes, g_cache_base + (record->address - g_cache_original_base));
+        ok = patch_cpu_number(bytes, run);
     }
     counts[ok ? record->kind : 0]++;
 }
@@ -800,7 +818,7 @@ void cache_apply_patches(const char *patch_file) {
     g_syscall_addresses = malloc(count * 8 + 8);
     g_patches = list;
     g_patch_count = count;
-    long counts[4] = {0};
+    long counts[6] = {0};
     for (size_t i = 0; i < count; i++) {
         uint64_t start = list[i].address;
         uint8_t *bytes = g_cache_base + (start - g_cache_original_base);
@@ -813,15 +831,16 @@ void cache_apply_patches(const char *patch_file) {
         uint64_t stop =
             start + (list[i].kind == PATCHCPU && find_gap(start + 4) >= 0 ? 12 : patchsize(&list[i], bytes));
         if (find_gap(stop - 1) < 0) {
-            apply_patch(&list[i], bytes, counts);
+            apply_patch(&list[i], bytes, intact(start), counts);
         } else if (fullcopy) {
             load_cache_piece((uint64_t)g_cache_base + (stop - 1 - g_cache_original_base));
         }
     }
 
     FlushInstructionCache(GetCurrentProcess(), 0, 0);
-    LOG_INFO("kernel boundary patched: %ld gs->fs, %ld syscall->ud2, %ld cpu-number reads, %ld mismatched", counts[1],
-             counts[2], counts[3], counts[0]);
+    LOG_INFO("kernel boundary patched: %ld gs (%ld direct), %ld syscalls (%ld direct), %ld cpu-number reads, "
+             "%ld mismatched",
+             counts[1], counts[4], counts[2], counts[5], counts[3], counts[0]);
 }
 
 int is_cache_syscall(uint64_t rip) {
@@ -947,7 +966,7 @@ static int fillgap(const CacheMapping *mapping, uint64_t low, uint64_t high) {
                 last = middle;
             }
         }
-        long counts[4] = {0};
+        long counts[6] = {0};
         for (; first < g_patch_count && g_patches[first].address < high; first++) {
             uint64_t start = g_patches[first].address,
                      stop = start + patchsize(&g_patches[first], piece + (start - from));
@@ -957,7 +976,7 @@ static int fillgap(const CacheMapping *mapping, uint64_t low, uint64_t high) {
                                 info.State == MEM_COMMIT && *site == 0xE9)) {
                 continue;
             }
-            apply_patch(&g_patches[first], piece + (start - from), counts);
+            apply_patch(&g_patches[first], piece + (start - from), 0, counts);
             for (uint64_t at = start; at < stop && at < to; at++) {
                 uint8_t *outside = g_cache_base + (at - g_cache_original_base);
                 if ((at < low || at >= high) && VirtualQuery(outside, &info, sizeof info) &&

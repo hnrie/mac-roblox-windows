@@ -33,7 +33,7 @@ static void addfind(finds *f, uint64_t address, int kind) {
     f->list[f->count++] = (patch){address, (uint8_t)kind, {0}};
 }
 
-static int decode(const uint8_t *code, size_t size, int *gs, int *flags) {
+int decode(const uint8_t *code, size_t size, int *gs, int *flags) {
     static const char first[] = "mmmmbzxxmmmmbzxx"
                                 "mmmmbzxxmmmmbzxx"
                                 "mmmmbzxxmmmmbzxx"

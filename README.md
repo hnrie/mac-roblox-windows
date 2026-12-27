@@ -85,15 +85,18 @@ GitHub switches scheduled workflows off after 60 days without a commit; turn
 
 Good places to start reading: `main()` in `src/app/main.c`, then `run_roblox()` in `src/app/launcher.c`.
 
-## Mac thread data and Windows waits
+## System calls and thread data
 
-Mac code finds per-thread data through the FS base. Windows clears a user-set FS base when a thread blocks in a
-Windows wait (a plain user-mode exception does not). The kernel therefore puts the Mac thread pointer back after every
-handled exception (`handle_exception` in `src/kernel/syscalls.c`) and after the direct `pthread_rwlock` wait
-(`wait_for_lock` in `src/kernel/read_write_lock.c`). Without those two restores, the first TLS access after a wake
-turned into an access violation and a "tsd repair". In the background test the repair rate fell from about 24,400/s to
-2,160/s and the speed report went from 46 fps (1,091 ms slowest frame) to 53 fps (565 ms); the test's first frame,
-five edge clicks, continued drawing and no-crash checks all pass.
+Mac code runs on the processor as it is. Where it would enter the macOS kernel, it jumps straight into this program:
+`src/loader/thunks.c` replaces each `syscall` and the `mov` before it with a jump to a small thunk, and the thunk goes to
+`syscallentry` in `src/kernel/trampolines.S`. No Windows exception is raised. In a test on a Zen 5 server a system call
+took about 47 ns this way and about 1,950 ns as an exception.
+
+Mac code finds per-thread data through `gs:`, which on Windows points at the thread's own block. The same file replaces
+each such instruction with one that reads the Mac thread pointer from a Windows TLS slot. An instruction shorter than
+five bytes, or one in an unusual form, is changed to `fs:` as before, and a system call that does not fit the pattern is
+still caught as an exception. Windows clears a user-set FS base when a thread blocks in a Windows wait, so the FS base is
+also put back after every system call.
 
 How names work:
 
@@ -144,6 +147,7 @@ Switches for tests are environment variables:
 | `ROBLOX_TEST_NO_GRAPHICS=1` | act as if the graphics card cannot run Roblox |
 | `ROBLOX_GL_DEBUG=1` | log complaints of the graphics driver |
 | `ROBLOX_NO_SHARP_PICTURES=1` | show Roblox's pictures at the size it uploads them |
+| `ROBLOX_NO_THUNKS=1` | catch system calls as exceptions and keep thread data on `fs:`, to compare or to find a bug |
 | `ROBLOX_TEST_PAGE=<address>` | open a page in the app's own web view |
 
 # DISCLAIMER

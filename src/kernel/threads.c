@@ -37,8 +37,13 @@ static void register_thread(MacThread *thread) {
     ReleaseSRWLockExclusive(&g_threads_lock);
 }
 
+static uint64_t retired[728];
+
 static void unregister_thread(MacThread *thread) {
     AcquireSRWLockExclusive(&g_threads_lock);
+    for (int i = 0; i < 728; i++) {
+        retired[i] += thread->counts[i];
+    }
     for (MacThread **link = &g_all_threads; *link; link = &(*link)->next) {
         if (*link == thread) {
             *link = thread->next;
@@ -46,6 +51,17 @@ static void unregister_thread(MacThread *thread) {
         }
     }
     ReleaseSRWLockExclusive(&g_threads_lock);
+}
+
+void sumcalls(uint64_t *total) {
+    AcquireSRWLockShared(&g_threads_lock);
+    memcpy(total, retired, sizeof retired);
+    for (MacThread *thread = g_all_threads; thread; thread = thread->next) {
+        for (int i = 0; i < 728; i++) {
+            total[i] += thread->counts[i];
+        }
+    }
+    ReleaseSRWLockShared(&g_threads_lock);
 }
 
 typedef struct {

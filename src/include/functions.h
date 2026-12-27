@@ -47,7 +47,12 @@ void request_workloop_worker(void *queue_handle, int qos);
 
 void install_window_server_hooks(void);
 
-uint8_t *allocate_trampoline(uint64_t near_address);
+uint8_t *newthunk(uint64_t target, int size);
+int intrampoline(uint64_t rip);
+DWORD tlsindex(int which);
+int jumpsyscall(uint8_t *bytes, uint8_t *run);
+int jumpgs(uint8_t *bytes, uint8_t *run, size_t size);
+void sumcalls(uint64_t *total);
 void install_objc_hooks(void);
 
 MacImage *find_disk_library(MacImage *from, const char *path);
