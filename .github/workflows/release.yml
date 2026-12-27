@@ -110,7 +110,8 @@ jobs:
           key: ${{ needs.mac.outputs.key }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
-      - uses: actions/cache/restore@v6
+      - id: kept
+        uses: actions/cache/restore@v6
         with:
           path: packcache
           key: packcache-latest
@@ -120,7 +121,8 @@ jobs:
           ROBLOX_PACK_CACHE: packcache
       - id: chunks
         run: echo "key=packcache-$(ls packcache | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/save@v6
+      - if: steps.chunks.outputs.key != steps.kept.outputs.cache-matched-key
+        uses: actions/cache/save@v6
         with:
           path: packcache
           key: ${{ steps.chunks.outputs.key }}
