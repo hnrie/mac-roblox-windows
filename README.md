@@ -67,6 +67,11 @@ Roblox version, and `beta` after it to keep a preview build from being replaced 
 | `watch` | looks every 5 minutes (GitHub may run it late) for a new Mac version of Roblox and releases it; a beta that passed its test is published as live without rebuilding |
 | `release` | collects the Mac files, makes `Roblox Mac.exe`, tests it and publishes the release |
 
+`release` keeps what rarely changes in the GitHub cache. The Mac files are collected again only when the macOS build of
+the runner, `src/mac/collect.c` or `src/include/usedlibs.inc` changes. `--pack` keeps compressed pieces in the folder named by `ROBLOX_PACK_CACHE`
+and compresses again only the pieces that changed. On `main` the program is uploaded to a draft release while it is
+tested, and the draft is published when the tests pass.
+
 GitHub switches scheduled workflows off after 60 days without a commit; turn
 `watch` on again in the Actions tab when that happens.
 

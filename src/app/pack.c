@@ -46,15 +46,19 @@ typedef struct {
     SIZE_T packedsize;
     DWORD error;
     HANDLE thread;
+    const wchar_t *cache;
+    wchar_t name[65];
+    int reused;
 } packjob;
 
 typedef struct {
     wchar_t *program, *folder, *target, *temp, path[32768];
     HANDLE source, out;
     BCRYPT_HASH_HANDLE hash;
-    packbytes names, chunks, records;
-    packjob jobs[4];
-    uint32_t threads, started, done, used, files;
+    packbytes names, chunks, records, kept;
+    packjob jobs[16];
+    wchar_t *cache;
+    uint32_t threads, started, done, used, files, reused;
     uint64_t offset, total;
     uint8_t *index;
 } packer;
@@ -234,13 +238,58 @@ static DWORD squeeze(const void *data, size_t size, DWORD block, void *out, SIZE
     return error;
 }
 
+static int loadchunk(const wchar_t *path, packjob *job) {
+    uint64_t size;
+    HANDLE file = openinput(path, &size);
+    if (file == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    DWORD got = 0;
+    int ok = size && size <= (64 << 20) + 65536 && readbytes(file, job->packed, (DWORD)size, &got) && got == size;
+    CloseHandle(file);
+    uint8_t *check = ok ? malloc(job->size) : NULL;
+    ok = check && decompress_chunk(job->packed, got, check, job->size) && !memcmp(check, job->raw, job->size);
+    free(check);
+    job->packedsize = got;
+    return ok;
+}
+
+static void savechunk(const wchar_t *path, packjob *job) {
+    wchar_t part[1100];
+    swprintf(part, 1100, L"%ls.%lu.part", path, GetCurrentThreadId());
+    HANDLE file = CreateFileW(part, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    int ok = writebytes(file, job->packed, job->packedsize);
+    CloseHandle(file);
+    if (!ok || !MoveFileExW(part, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(part);
+    }
+}
+
 static DWORD WINAPI runjob(LPVOID context) {
     packjob *job = context;
     if (!job->packed) {
         job->packed = malloc((64 << 20) + 65536);
     }
-    job->error =
-        job->packed ? squeeze(job->raw, job->size, 64 << 20, job->packed, &job->packedsize) : ERROR_OUTOFMEMORY;
+    wchar_t path[1024];
+    uint8_t digest[32];
+    job->reused = 0;
+    job->name[0] = 0;
+    if (job->packed && job->cache && !BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, job->raw, job->size, digest, 32)) {
+        for (int i = 0; i < 32; i++) {
+            swprintf(job->name + i * 2, 3, L"%02x", digest[i]);
+        }
+        swprintf(path, 1024, L"%ls\\%ls", job->cache, job->name);
+        job->reused = loadchunk(path, job);
+    }
+    job->error = !job->packed ? ERROR_OUTOFMEMORY
+                 : job->reused ? 0
+                               : squeeze(job->raw, job->size, 64 << 20, job->packed, &job->packedsize);
+    if (!job->error && !job->reused && job->name[0]) {
+        savechunk(path, job);
+    }
     return 0;
 }
 
@@ -255,6 +304,7 @@ static void waitjob(packjob *job) {
 static void startchunk(packer *p) {
     packjob *job = &p->jobs[p->started++ % p->threads];
     job->size = p->used;
+    job->cache = p->cache;
     p->used = 0;
     job->thread = CreateThread(NULL, 0, runjob, job, 0, NULL);
     if (!job->thread) {
@@ -266,7 +316,7 @@ static int finishchunk(packer *p) {
     packjob *job = &p->jobs[p->done % p->threads];
     waitjob(job);
     if (job->error) {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 16; i++) {
             waitjob(&p->jobs[i]);
         }
         runjob(job);
@@ -279,13 +329,14 @@ static int finishchunk(packer *p) {
         return fail("pack: cannot write, is the disk full? (error %lu)", GetLastError());
     }
     if (BCryptHashData(p->hash, job->packed, (ULONG)job->packedsize, 0) ||
-        !addbytes(&p->chunks, &entry, sizeof entry)) {
+        !addbytes(&p->chunks, &entry, sizeof entry) || !addbytes(&p->kept, job->name, sizeof job->name)) {
         return fail("pack: out of memory");
     }
     p->offset += job->packedsize;
     p->done++;
-    fprintf(stderr, "pack: chunk %u written, %.0f MB packed into %.0f MB\n", p->done, job->size / 1e6,
-            job->packedsize / 1e6);
+    p->reused += job->reused;
+    fprintf(stderr, "pack: chunk %u %s, %.0f MB packed into %.0f MB\n", p->done, job->reused ? "reused" : "written",
+            job->size / 1e6, job->packedsize / 1e6);
     fflush(stderr);
     return 1;
 }
@@ -323,6 +374,10 @@ static int adddata(packer *p, const uint8_t *data, uint32_t size, uint64_t offse
     return 1;
 }
 
+static int isapp(const char *name) {
+    return !strncmp(name, "root/Applications/", 18);
+}
+
 static int addfile(packer *p, const char *name) {
     uint64_t size, offset = 0;
     HANDLE file = openinput(p->path, &size);
@@ -340,6 +395,9 @@ static int addfile(packer *p, const char *name) {
     DWORD got = 1;
     int ok = 1;
     while (ok && got) {
+        if (size > 64 << 20 && !(offset % (64 << 20)) && p->used) {
+            startchunk(p);
+        }
         if (!readbytes(file, block, sizeof block, &got)) {
             ok = fail("pack: cannot read %s (error %lu)", name, GetLastError());
         } else if (got && (size <= 64 << 20 || block[0] || memcmp(block, block + 1, got - 1))) {
@@ -353,6 +411,9 @@ static int addfile(packer *p, const char *name) {
     }
     if (offset != size) {
         return fail("pack: %s changed while it was read", name);
+    }
+    if (size > 64 << 20 && p->used) {
+        startchunk(p);
     }
     record.pieces = (uint32_t)((p->records.size - first) / sizeof(packpiece));
     memcpy(p->records.data + at, &record, sizeof record);
@@ -491,6 +552,9 @@ static const char *extension(const char *name) {
 static int order(const void *left, const void *right) {
     const char *a = *(const char *const *)left, *b = *(const char *const *)right;
     size_t x = strcspn(a, "/"), y = strcspn(b, "/");
+    if (isapp(a) != isapp(b)) {
+        return isapp(a) - isapp(b);
+    }
     int result = memcmp(a, b, x < y ? x : y);
     if (!result) {
         result = (x > y) - (x < y);
@@ -499,6 +563,28 @@ static int order(const void *left, const void *right) {
         result = strcmp(extension(a), extension(b));
     }
     return result ? result : strcmp(a, b);
+}
+
+static void prune(packer *p) {
+    wchar_t path[1024];
+    WIN32_FIND_DATAW found;
+    swprintf(path, 1024, L"%ls\\*", p->cache);
+    HANDLE search = FindFirstFileW(path, &found);
+    if (search == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        int used = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                   wcsspn(found.cFileName, L"0123456789abcdef") != 64;
+        for (size_t at = 0; !used && at < p->kept.size; at += 65 * sizeof(wchar_t)) {
+            used = !wcscmp(found.cFileName, (const wchar_t *)(p->kept.data + at));
+        }
+        if (!used) {
+            swprintf(path, 1024, L"%ls\\%ls", p->cache, found.cFileName);
+            DeleteFileW(path);
+        }
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
 }
 
 static int writepack(packer *p, const char *program, const char *folder, const char *out) {
@@ -554,13 +640,21 @@ static int writepack(packer *p, const char *program, const char *folder, const c
     GetSystemInfo(&system);
     MEMORYSTATUSEX memory = {.dwLength = sizeof memory};
     GlobalMemoryStatusEx(&memory);
-    p->threads = system.dwNumberOfProcessors < 4 ? system.dwNumberOfProcessors : 4;
+    p->threads = system.dwNumberOfProcessors < 16 ? system.dwNumberOfProcessors : 16;
     while (p->threads > 1 && p->threads * (768ull << 20) > memory.ullAvailPageFile) {
         p->threads--;
     }
     fprintf(stderr, "pack: %zu files, %u compression threads\n", count, p->threads);
     fflush(stderr);
+    const char *cache = getenv("ROBLOX_PACK_CACHE");
+    p->cache = cache ? widepath(cache) : NULL;
+    if (p->cache) {
+        CreateDirectoryW(p->cache, NULL);
+    }
     for (size_t i = 0; i < count; i++) {
+        if (i && isapp(names[i]) && !isapp(names[i - 1]) && p->used) {
+            startchunk(p);
+        }
         wcscpy(p->path, p->folder);
         p->path[base - 1] = L'\\';
         MultiByteToWideChar(CP_UTF8, 0, names[i], -1, p->path + base, (int)(32768 - base));
@@ -610,8 +704,11 @@ static int writepack(packer *p, const char *program, const char *folder, const c
     if (!finishoutput(&p->out, &p->temp, p->target, MOVEFILE_REPLACE_EXISTING, "pack", out)) {
         return 0;
     }
-    fprintf(stderr, "pack: %s: %.0f MB, with %u files of %.0f MB in %u chunks\n", out,
-            (p->offset + packedsize + sizeof trailer) / 1e6, p->files, p->total / 1e6, p->done);
+    fprintf(stderr, "pack: %s: %.0f MB, with %u files of %.0f MB in %u chunks, %u of them reused\n", out,
+            (p->offset + packedsize + sizeof trailer) / 1e6, p->files, p->total / 1e6, p->done, p->reused);
+    if (p->cache) {
+        prune(p);
+    }
     return 1;
 }
 
@@ -622,7 +719,7 @@ int packprogram(const char *program, const char *folder, const char *out) {
     }
     p->source = p->out = INVALID_HANDLE_VALUE;
     int ok = writepack(p, program, folder, out);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 16; i++) {
         waitjob(&p->jobs[i]);
         free(p->jobs[i].raw);
         free(p->jobs[i].packed);
@@ -637,6 +734,8 @@ int packprogram(const char *program, const char *folder, const char *out) {
     free(p->names.data);
     free(p->chunks.data);
     free(p->records.data);
+    free(p->kept.data);
+    free(p->cache);
     free(p->index);
     free(p->program);
     free(p->folder);

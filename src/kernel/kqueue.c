@@ -200,6 +200,7 @@ static int checknote(KernelQueue *queue, EventNote *note, int type, int *sample)
 }
 
 static DWORD WINAPI io_thread(LPVOID context) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     (void)context;
     int idle = 0, size = 0, (*watch)[2] = NULL;
     for (;;) {
@@ -291,6 +292,7 @@ void kqrearm(int fd, int want) {
 }
 
 static DWORD WINAPI timer_thread(LPVOID context) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     (void)context;
     LOCK_KQUEUES();
     for (;;) {

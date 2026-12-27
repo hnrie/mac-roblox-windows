@@ -63,27 +63,37 @@ jobs:
   mac:
     needs: pick
     runs-on: macos-26-intel
+    concurrency:
+      group: macfiles
+      cancel-in-progress: false
     outputs:
-      artifact: ${{ steps.send.outputs.artifact-id }}
+      key: ${{ steps.key.outputs.key }}
     steps:
       - uses: actions/checkout@v7
-      - run: clang -O2 -Wall src/mac/collect.c -o "$RUNNER_TEMP/collect"
-      - run: '"$RUNNER_TEMP/collect" "$RUNNER_TEMP/macfiles"'
-      - run: cd "$RUNNER_TEMP/macfiles/root" && du -m -d 4 . | sort -rn | head -n 60
-      - id: send
-        uses: actions/upload-artifact@v7
+      - id: key
+        run: echo "key=macfiles-$(sw_vers -buildVersion)-${{ hashFiles('src/mac/collect.c', 'src/include/usedlibs.inc') }}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v6
         with:
-          name: macfiles-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
-          path: ${{ runner.temp }}/macfiles
-          include-hidden-files: true
-          retention-days: 1
+          path: macfiles
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          clang -O2 -Wall src/mac/collect.c -o "$RUNNER_TEMP/collect"
+          "$RUNNER_TEMP/collect" macfiles
+          cd macfiles/root && du -m -d 4 . | sort -rn | head -n 60
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: macfiles
+          key: ${{ steps.key.outputs.key }}
 
   build:
     needs: [pick, mac]
     runs-on: windows-2025
-    permissions:
-      contents: read
-      actions: write
+    outputs:
+      sum: ${{ steps.sum.outputs.sum }}
     defaults:
       run:
         shell: bash
@@ -93,12 +103,29 @@ jobs:
       UPLOAD: ${{ needs.pick.outputs.upload }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: macfiles-${{ env.CHANNEL }}-${{ env.VERSION }}
-          path: ${{ runner.temp }}/macfiles
       - run: sh build.sh
-      - run: ./build/RobloxTest.exe --pack "$RUNNER_TEMP/macfiles" build/Roblox.exe "dist/RobloxMac-$CHANNEL-$VERSION.exe" "$UPLOAD" "$CHANNEL"
+      - uses: actions/cache/restore@v6
+        with:
+          path: macfiles
+          key: ${{ needs.mac.outputs.key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: packcache
+          key: packcache-latest
+          restore-keys: packcache-
+      - run: ./build/RobloxTest.exe --pack macfiles build/Roblox.exe "dist/RobloxMac-$CHANNEL-$VERSION.exe" "$UPLOAD" "$CHANNEL"
+        env:
+          ROBLOX_PACK_CACHE: packcache
+      - id: chunks
+        run: echo "key=packcache-$(ls packcache | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v6
+        with:
+          path: packcache
+          key: ${{ steps.chunks.outputs.key }}
+      - id: sum
+        run: echo "sum=sha256:$(sha256sum dist/RobloxMac-*.exe | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - run: cp build/RobloxTest.exe dist/
       - uses: actions/upload-artifact@v7
         with:
@@ -108,10 +135,6 @@ jobs:
             dist/RobloxTest.exe
           retention-days: 1
           compression-level: 0
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT: ${{ needs.mac.outputs.artifact }}
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
 
   test:
     needs: [pick, build]
@@ -128,6 +151,11 @@ jobs:
         with:
           name: build-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
       - run: ./RobloxTest.exe --test RobloxMac-*.exe "screen-${{ matrix.os }}.png"
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+      - if: always()
+        run: grep -E "speed:|kernel boundary|first frame|shared cache mapped" "$LOCALAPPDATA/MacRoblox/macload.log" || true
       - if: failure()
         run: cp "$LOCALAPPDATA/MacRoblox/macload.log" macload.log
       - if: failure()
@@ -144,9 +172,9 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
-  publish:
-    needs: [pick, build, test]
-    if: ${{ !cancelled() && needs.test.result == 'success' && github.ref == 'refs/heads/main' }}
+  stage:
+    needs: [pick, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,12 +183,35 @@ jobs:
       GH_REPO: ${{ github.repository }}
       CHANNEL: ${{ needs.pick.outputs.channel }}
       VERSION: ${{ needs.pick.outputs.version }}
-      UPLOAD: ${{ needs.pick.outputs.upload }}
-      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: build-${{ env.CHANNEL }}-${{ env.VERSION }}
+      - run: |
+          tag="mac-$VERSION-$CHANNEL"
+          state=$(gh release view "$tag" --json isDraft --jq .isDraft 2> /dev/null || echo none)
+          if [ "$state" = none ]; then
+            gh release create "$tag" RobloxMac-*.exe --draft --title "Roblox Mac $VERSION ($CHANNEL)" --notes "Being tested."
+          elif [ "$state" = true ]; then
+            gh release upload "$tag" RobloxMac-*.exe --clobber
+          fi
+
+  publish:
+    needs: [pick, build, test, stage]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.stage.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ needs.pick.outputs.channel }}
+      VERSION: ${{ needs.pick.outputs.version }}
+      UPLOAD: ${{ needs.pick.outputs.upload }}
+      SUM: ${{ needs.build.outputs.sum }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
       - uses: actions/download-artifact@v8
         with:
           pattern: screen-${{ env.CHANNEL }}-${{ env.VERSION }}-*
@@ -177,28 +228,41 @@ jobs:
             echo
             echo "Start test on Windows Server 2022 and 2025: **passed** ([run]($RUN))."
           } > notes.md
-          files=(RobloxMac-*.exe)
-          for screen in screens/*.png; do [ -f "$screen" ] && files+=("$screen"); done
-          if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --clobber
-            gh release edit "$tag" --notes-file notes.md --draft=false --latest="$latest"
-          else
-            gh release create "$tag" "${files[@]}" --title "Roblox Mac $VERSION ($CHANNEL)" --notes-file notes.md --latest="$latest"
+          program="RobloxMac-$CHANNEL-$VERSION.exe"
+          have=$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$program\") | .digest" 2> /dev/null || true)
+          if [ "$have" != "$SUM" ]; then
+            gh run download "$GITHUB_RUN_ID" -n "build-$CHANNEL-$VERSION" -D program
+            if gh release view "$tag" > /dev/null 2>&1; then
+              gh release upload "$tag" "program/$program" --clobber
+            else
+              gh release create "$tag" "program/$program" --draft --title "Roblox Mac $VERSION ($CHANNEL)" --notes "Being tested."
+            fi
           fi
+          files=()
+          for screen in screens/*.png; do [ -f "$screen" ] && files+=("$screen"); done
+          if [ ${#files[@]} -gt 0 ]; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          fi
+          gh release edit "$tag" --notes-file notes.md --draft=false --latest="$latest"
 
   report:
-    needs: [pick, mac, build, test, publish]
-    if: ${{ !cancelled() && (needs.mac.result == 'failure' || needs.build.result == 'failure' || needs.test.result == 'failure' || needs.publish.result == 'failure') && github.ref == 'refs/heads/main' }}
+    needs: [pick, mac, build, test, stage, publish]
+    if: ${{ !cancelled() && (needs.mac.result == 'failure' || needs.build.result == 'failure' || needs.test.result == 'failure' || needs.stage.result == 'failure' || needs.publish.result == 'failure') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
+      contents: write
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TITLE: 'Release failed: Roblox ${{ needs.pick.outputs.version }} (${{ needs.pick.outputs.channel }})'
+      TAG: 'mac-${{ needs.pick.outputs.version }}-${{ needs.pick.outputs.channel }}'
       RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - run: |
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
+            gh release delete "$TAG" --yes
+          fi
           if ! gh issue list --state open --limit 200 --json title --jq '.[].title' | grep -qxF "$TITLE"; then
             printf '%s\n\n%s\n' "The automatic release failed: $RUN" \
               "Close this issue to try again, or run the release workflow by hand." > body.md

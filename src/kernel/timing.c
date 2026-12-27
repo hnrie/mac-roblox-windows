@@ -14,7 +14,10 @@ void start_timing(void) {
     nt_wait_alert = (ConditionWaitFunction)(void *)GetProcAddress(module, "RtlSleepConditionVariableSRW");
     nt_wait_on_address = (AddressWaitFunction)(void *)GetProcAddress(module, "RtlWaitOnAddress");
     PROCESS_POWER_THROTTLING_STATE throttling = {PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0x1 | 0x4, 0};
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling);
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling)) {
+        throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling);
+    }
     timeBeginPeriod(1);
     LONG(NTAPI * set_timer_resolution)(ULONG, BOOLEAN, PULONG) = (void *)GetProcAddress(module, "NtSetTimerResolution");
     ULONG current = 0;
@@ -62,6 +65,19 @@ void sleep_until(uint64_t deadline) {
         }
     }
     set_thread_data(get_thread_data());
+}
+
+void napuntil(uint64_t deadline) {
+    uint64_t now = mach_time_now();
+    if (!timer) {
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x2, TIMER_ALL_ACCESS);
+    }
+    if (timer && deadline > now + 1000000) {
+        LARGE_INTEGER counter = {.QuadPart = -(LONGLONG)((deadline - now) / 100)};
+        SetWaitableTimer(timer, &counter, 0, NULL, NULL, FALSE);
+        WaitForSingleObject(timer, INFINITE);
+    }
+    sleep_until(deadline);
 }
 
 void droptimer(void) {

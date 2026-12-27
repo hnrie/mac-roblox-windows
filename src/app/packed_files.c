@@ -8,7 +8,7 @@
 
 #define SPARE_SPACE (300ull << 20)
 #define SPARSE_FILE_SIZE (64u << 20)
-#define MAX_UNPACK_WORKERS 5
+#define MAX_UNPACK_WORKERS 8
 #define SETUP_WAIT_MS 300000
 
 #pragma pack(push, 1)
@@ -450,7 +450,7 @@ static void compress_files_on_disk(void) {
     GetSystemDirectoryW(system, MAX_PATH);
     for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) {
         wchar_t command[MAX_PATH + 40];
-        swprintf(command, MAX_PATH + 40, L"\"%ls\\compact.exe\" /c /i /q /s /exe:lzx", system);
+        swprintf(command, MAX_PATH + 40, L"\"%ls\\compact.exe\" /c /i /q /s /exe:xpress8k", system);
         get_target_path(path, folders[i]);
         run_hidden(command, path);
     }
@@ -494,7 +494,9 @@ static void unpack_files(HANDLE program_file) {
     DeleteFileW(path);
     prepare_jobs(index_data);
     run_unpack_workers();
-    compress_files_on_disk();
+    if (!is_background_test()) {
+        compress_files_on_disk();
+    }
     create_player_folders();
     write_unpacked_version();
     g_is_finished = 1;

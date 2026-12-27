@@ -551,7 +551,13 @@ static void netsleep(WSAPOLLFD *entries, int count, int other, uint64_t end, int
     }
     if (other || !count) {
         uint64_t next = now + (spin < 50 ? 1000000 : 4000000);
-        sleep_until(other && next < end ? next : end);
+        next = other && next < end ? next : end;
+        if (count && next - now >= 1000000) {
+            WSAPoll(entries, count, (int)((next - now) / 1000000));
+            set_thread_data(get_thread_data());
+        } else {
+            napuntil(next);
+        }
         return;
     }
     uint64_t milliseconds = (end - now + 999999) / 1000000;

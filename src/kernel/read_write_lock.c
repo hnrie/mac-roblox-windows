@@ -83,7 +83,7 @@ static MAC int hook_rwlock_unlock(RwLock *lock) {
         }
         LONG previous = value < 0 ? 0 : value - 1;
         if (InterlockedCompareExchange(&lock->state, previous, value) == value) {
-            if (lock->waiters) {
+            if (!previous && lock->waiters) {
                 WakeByAddressAll((void *)&lock->state);
             }
             return 0;

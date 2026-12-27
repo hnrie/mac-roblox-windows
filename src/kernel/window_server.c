@@ -87,7 +87,8 @@ void answer_window_server_call(uint32_t port, int id, const uint8_t *request_byt
         return;
     }
     static uint8_t seen[4096];
-    if (!seen[id & 4095]++ || g_log_level >= LEVEL_TRACE) {
+    if (!seen[id & 4095] || g_log_level >= LEVEL_TRACE) {
+        seen[id & 4095] = 1;
         LOG_INFO("windowserver: request %d (%u bytes) from %s", id, size,
                  find_calling_function(rbp, callers, sizeof callers));
     }

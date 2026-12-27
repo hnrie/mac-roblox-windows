@@ -4,6 +4,7 @@ void start_timing(void);
 void wait_until(CONDITION_VARIABLE *condition, SRWLOCK *lock, uint64_t deadline);
 int wait_on_address(volatile void *address, void *expected, size_t size, uint64_t nanoseconds);
 void sleep_until(uint64_t deadline);
+void napuntil(uint64_t deadline);
 void droptimer(void);
 
 enum {
@@ -178,6 +179,7 @@ typedef struct MacThread {
     int call_number;
     void *workloop;
     uint32_t workloop_flags;
+    int urgent;
     uint64_t counts[728];
 } MacThread;
 

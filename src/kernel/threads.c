@@ -412,7 +412,23 @@ int64_t sys_bsdthread_terminate(SyscallArgs *args) {
     return 0;
 }
 
+static int qos_from_priority(uint64_t prio) {
+    uint32_t bit_index = (uint32_t)(prio >> 8) & 0x3F;
+    return bit_index ? __builtin_ctz(bit_index) + 1 : 4;
+}
+
+static void seturgency(MacThread *thread, int qos) {
+    int urgent = qos >= 6;
+    if (thread->urgent != urgent) {
+        thread->urgent = urgent;
+        SetThreadPriority(GetCurrentThread(), urgent ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+    }
+}
+
 int64_t sys_bsdthread_ctl(SyscallArgs *args) {
+    if (args->a[0] == 0x100 && (args->a[3] & 1)) {
+        seturgency(current_thread(), qos_from_priority(args->a[1]));
+    }
     switch (args->a[0]) {
         case 0x100:
         case 0x200:
@@ -458,11 +474,6 @@ static int g_idle_workers, g_worker_count, starting;
 int64_t sys_workq_open(SyscallArgs *args) {
     (void)args;
     return 0;
-}
-
-static int qos_from_priority(uint64_t prio) {
-    uint32_t bit_index = (uint32_t)(prio >> 8) & 0x3F;
-    return bit_index ? __builtin_ctz(bit_index) + 1 : 4;
 }
 
 static uint32_t take_work(int *bucket, void **workloop_out) {
@@ -562,6 +573,7 @@ static void wait_for_work(MacThread *thread, uint32_t extra, uint64_t regs[8]) {
                 }
             }
         }
+        seturgency(thread, flags & FLAG_QOS ? (int)(flags & 0xF) : 4);
         uint64_t rsp = data - 0x100;
         regs[0] = g_worker_start;
         regs[1] = rsp & ~15ull;
@@ -949,6 +961,7 @@ int64_t sys_psynch(int number, SyscallArgs *args) {
 _Noreturn void run_main_thread(uint64_t rip, uint64_t rsp, uint64_t argument0, uint64_t argument1, uint64_t argument2,
                                uint64_t argument3) {
     MacThread *thread = current_thread();
+    seturgency(thread, 6);
     uint64_t regs[8] = {rip, rsp, argument0, argument1, argument2, argument3, 0, 0};
     switch_to_mac_stack(thread);
     enter_mac(regs, &thread->host_rsp);

@@ -8,6 +8,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <endpointvolume.h>
+#include <avrt.h>
 #include <math.h>
 
 typedef struct VolumeMeter {
@@ -127,7 +128,7 @@ static IAudioClient *open_client(const SoundUnit *unit, IAudioRenderClient **ren
         WAVEFORMATEX wave_format = {
             WAVE_FORMAT_IEEE_FLOAT, 2, (DWORD)unit->format.rate, (DWORD)unit->format.rate * 8, 8, 32, 0};
         HRESULT result = IAudioClient_Initialize(audio_client, AUDCLNT_SHAREMODE_SHARED,
-                                                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | 0x80000000 | 0x08000000, 300000, 0,
+                                                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | 0x80000000 | 0x08000000, 0, 0,
                                                  &wave_format, NULL);
         if (SUCCEEDED(result)) {
             result = IAudioClient_SetEventHandle(audio_client, event);
@@ -203,6 +204,8 @@ static MAC void *playback_thread(void *argument) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HANDLE event = CreateEventW(0, 0, 0, 0);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    DWORD task = 0;
+    AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     SetThreadDescription(GetCurrentThread(), L"audio output");
     const AudioFormat format = unit->format;
     int planar = (format.flags & 0x20) != 0;

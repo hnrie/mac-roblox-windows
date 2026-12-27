@@ -1373,6 +1373,7 @@ typedef struct GlContext {
     CRITICAL_SECTION lock;
     uint32_t connection_id, window_id, surface_id;
     int dirty;
+    GLsync fence;
 } GlContext;
 
 static int64_t g_video_memory;
@@ -1384,9 +1385,11 @@ static PFNWGLSWAPINTERVALEXTPROC real_swap_interval;
 static void load_windows_opengl(void) {
     static SRWLOCK lock = SRWLOCK_INIT;
     static int done;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+        return;
+    }
     AcquireSRWLockExclusive(&lock);
     if (!done) {
-        done = 1;
         g_context_slot = TlsAlloc();
         create_game_window();
         HWND window = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, 0, 0, 0, 0);
@@ -1437,6 +1440,7 @@ static void load_windows_opengl(void) {
         ReleaseDC(window, device_context);
         DestroyWindow(window);
     }
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -1663,7 +1667,7 @@ static MAC int hook_create_context(PixelFormat *format, GlContext *share, GlCont
     context->refs = 1;
     context->pixel_format = hook_retain_pixel_format(format);
     context->dc = g_helper_dc;
-    context->interval = 1;
+    context->interval = 0;
     InitializeCriticalSection(&context->lock);
     *out = context;
     LOG_INFO("gl: created an OpenGL %s context", core ? "4.1 core" : "2.1");
@@ -1674,15 +1678,28 @@ static MAC GlContext *hook_get_current_context(void) {
     return g_context_slot == TLS_OUT_OF_INDEXES ? NULL : TlsGetValue(g_context_slot);
 }
 
+static void applyinterval(GlContext *context) {
+    static HDC device;
+    static int interval;
+    if (real_swap_interval && (device != context->dc || interval != context->interval)) {
+        device = context->dc;
+        interval = context->interval;
+        real_swap_interval(interval);
+    }
+}
+
 static MAC int hook_set_current_context(GlContext *context) {
     load_windows_opengl();
-    if (!wglMakeCurrent(context ? context->dc : 0, context ? context->handle : 0) && context) {
-        LOG_ERROR("gl: wglMakeCurrent failed (%lu)", GetLastError());
-        return 10009;
+    if (!context || TlsGetValue(g_context_slot) != context || wglGetCurrentContext() != context->handle ||
+        wglGetCurrentDC() != context->dc) {
+        if (!wglMakeCurrent(context ? context->dc : 0, context ? context->handle : 0) && context) {
+            LOG_ERROR("gl: wglMakeCurrent failed (%lu)", GetLastError());
+            return 10009;
+        }
+        TlsSetValue(g_context_slot, context);
     }
-    TlsSetValue(g_context_slot, context);
-    if (context && real_swap_interval) {
-        real_swap_interval(context->interval);
+    if (context) {
+        applyinterval(context);
     }
     return 0;
 }
@@ -1862,7 +1879,30 @@ static MAC int hook_flush_drawable(GlContext *context) {
         worst = 0;
         started = counter;
     }
+    if (GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_ABOVE_NORMAL) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     SwapBuffers(context->dc);
+    static PFNGLFENCESYNCPROC fencesync;
+    static PFNGLCLIENTWAITSYNCPROC waitsync;
+    static PFNGLDELETESYNCPROC deletesync;
+    static int looked;
+    if (hook_get_current_context() == context) {
+        if (!looked) {
+            looked = 1;
+            fencesync = (void *)wglGetProcAddress("glFenceSync");
+            waitsync = (void *)wglGetProcAddress("glClientWaitSync");
+            deletesync = (void *)wglGetProcAddress("glDeleteSync");
+        }
+        if (fencesync && waitsync && deletesync) {
+            GLsync previous = context->fence;
+            context->fence = fencesync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (previous) {
+                waitsync(previous, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000);
+                deletesync(previous);
+            }
+        }
+    }
     return 0;
 }
 
@@ -1870,8 +1910,8 @@ static MAC int hook_set_parameter(GlContext *context, int parameter, const int *
     if (parameter == 222) {
         LOG_INFO("gl: swap interval %d asked", *values);
         context->interval = *values;
-        if (hook_get_current_context() == context && real_swap_interval) {
-            real_swap_interval(*values);
+        if (hook_get_current_context() == context) {
+            applyinterval(context);
         }
     } else if (parameter >= 0 && parameter < 1024) {
         context->params[parameter / 4] = *values;

@@ -1129,9 +1129,11 @@ static uint32_t signal_semaphore(uint32_t name) {
     int ok = port && port->kind == PK_SEMA;
     if (ok) {
         port->count++;
-        WakeConditionVariable(&port->wake);
     }
     UNLOCK_PORTS();
+    if (ok) {
+        WakeConditionVariable(&port->wake);
+    }
     return ok ? 0 : KERN_INVALID_ARGUMENT;
 }
 
@@ -1488,8 +1490,10 @@ uint64_t handle_mach_trap(int number, SyscallArgs *args) {
             SwitchToThread();
             return 0;
         case 61:
-            if (address_inout[1] == 2 || address_inout[1] == 1) {
-                sleep_until(mach_time_now() + third_name * 1000000ull);
+            if (address_inout[1] == 2 || address_inout[1] == 5) {
+                napuntil(mach_time_now() + third_name * 1000000ull);
+            } else if (address_inout[1] == 3) {
+                napuntil(mach_time_now() + third_name * 1000ull);
             } else {
                 SwitchToThread();
             }

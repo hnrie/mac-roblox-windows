@@ -1235,7 +1235,7 @@ static int64_t mac_statfs(void *buffer) {
 
 static void sleep_nanoseconds(uint64_t nanoseconds) {
     if (nanoseconds >= 100000) {
-        sleep_until(mach_time_now() + nanoseconds);
+        napuntil(mach_time_now() + nanoseconds);
         return;
     }
     LARGE_INTEGER frequency, before, after;

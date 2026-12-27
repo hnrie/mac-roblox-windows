@@ -11,7 +11,7 @@
 
 typedef struct {
     uint64_t start, end;
-    int protection;
+    int protection, committed;
 } MemoryRange;
 
 static MemoryRange *g_ranges;
@@ -71,7 +71,7 @@ static void remove_range(size_t i) {
 
 static void merge_range(size_t i) {
     if (i + 1 < g_range_count && g_ranges[i].end == g_ranges[i + 1].start &&
-        g_ranges[i].protection == g_ranges[i + 1].protection) {
+        g_ranges[i].protection == g_ranges[i + 1].protection && g_ranges[i].committed == g_ranges[i + 1].committed) {
         g_ranges[i].end = g_ranges[i + 1].end;
         remove_range(i + 1);
     }
@@ -87,9 +87,9 @@ static void split_range(uint64_t address) {
     }
 }
 
-static void mark_used(uint64_t address, uint64_t length, int protection) {
+static void mark_used(uint64_t address, uint64_t length, int protection, int committed) {
     size_t i = find_range_index(address);
-    insert_range(i, (MemoryRange){address, address + length, protection});
+    insert_range(i, (MemoryRange){address, address + length, protection, committed});
     merge_range(i);
     if (i) {
         merge_range(i - 1);
@@ -232,13 +232,14 @@ uint64_t vm_map(uint64_t addr, uint64_t length, int protection, int fixed, int o
             return 0;
         }
     }
-    if (protection && length <= EAGER_LIMIT &&
-        !VirtualAlloc((void *)address, length, MEM_COMMIT, windows_protection(protection)) && length <= 0x1000000) {
+    int committed = protection && length <= EAGER_LIMIT &&
+                    VirtualAlloc((void *)address, length, MEM_COMMIT, windows_protection(protection));
+    if (!committed && protection && length <= 0x1000000) {
         ReleaseSRWLockExclusive(&g_memory_lock);
         *err = MAC_ENOMEM;
         return 0;
     }
-    mark_used(address, length, protection);
+    mark_used(address, length, protection, committed);
     ReleaseSRWLockExclusive(&g_memory_lock);
     return address;
 }
@@ -289,6 +290,16 @@ int vm_fault(uint64_t address, int write) {
 
 void vm_touch(uint64_t address, uint64_t length, int write) {
     if (!is_in_arena(address, 1)) {
+        return;
+    }
+    uint64_t covered = address;
+    AcquireSRWLockShared(&g_memory_lock);
+    for (size_t i = find_range_index(address);
+         covered < address + length && i < g_range_count && g_ranges[i].start <= covered && g_ranges[i].committed; i++) {
+        covered = g_ranges[i].end;
+    }
+    ReleaseSRWLockShared(&g_memory_lock);
+    if (covered >= address + length) {
         return;
     }
     for (uint64_t page_address = PAGE_START(address); page_address < address + length;) {
@@ -431,9 +442,10 @@ int vm_protect(uint64_t address, uint64_t length, int protection) {
         split_range(end_address);
         for (size_t i = find_range_index(address); i < g_range_count && g_ranges[i].end <= end_address; i++) {
             g_ranges[i].protection = protection;
-            if (protection && end_address - address <= EAGER_LIMIT) {
+            if (protection && end_address - address <= EAGER_LIMIT &&
                 VirtualAlloc((void *)g_ranges[i].start, g_ranges[i].end - g_ranges[i].start, MEM_COMMIT,
-                             windows_protection(protection));
+                             windows_protection(protection))) {
+                g_ranges[i].committed = 1;
             }
         }
     }
