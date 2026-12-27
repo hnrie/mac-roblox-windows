@@ -36,9 +36,6 @@ uint8_t *newthunk(uint64_t target, int size) {
         }
     }
     ReleaseSRWLockExclusive(&lock);
-    if (!thunk) {
-        stop_with_error("no room for hook trampolines near %#llx", (unsigned long long)target);
-    }
     return thunk;
 }
 
@@ -103,6 +100,9 @@ int jumpsyscall(uint8_t *bytes, uint8_t *run) {
         }
     }
     uint8_t *thunk = newthunk((uint64_t)run, back + 24);
+    if (!thunk) {
+        return 0;
+    }
     uint64_t next = (uint64_t)run + 2, entry = (uint64_t)syscallentry;
     memcpy(thunk, bytes - back, back);
     memcpy(thunk + back, "\x49\xBB", 2);
@@ -138,6 +138,9 @@ int jumpgs(uint8_t *bytes, uint8_t *run, size_t size) {
         at++;
     }
     int legacy = at - 1, rex = (bytes[at] & 0xF0) == 0x40 ? bytes[at++] : 0, opcode = at, map = 0;
+    if ((bytes[at] & 0xF0) == 0x40) {
+        return 0;
+    }
     if (bytes[at] == 0x0F) {
         at++;
         map = bytes[at] == 0x38 || bytes[at] == 0x3A ? 2 : 1;
@@ -174,6 +177,9 @@ int jumpgs(uint8_t *bytes, uint8_t *run, size_t size) {
         memcpy(&offset, bytes + at, 4);
         at += 4;
     }
+    if (base >= 0 && (offset || (base & 7) == 5)) {
+        return 0;
+    }
     int immediate = length - at;
     int highbyte = !rex && reg >= 4 &&
                    ((!map && memchr(bytewise, code, sizeof bytewise)) || (map == 1 && (code == 0xB0 || code == 0xC0)));
@@ -193,11 +199,8 @@ int jumpgs(uint8_t *bytes, uint8_t *run, size_t size) {
     if (base >= 0) {
         thunk[count++] = (uint8_t)(0x48 | (temp >> 3) << 2 | (temp >> 3) << 1 | base >> 3);
         thunk[count++] = 0x8D;
-        thunk[count++] = (uint8_t)(((base & 7) == 5 ? 0x44 : 0x04) | (temp & 7) << 3);
+        thunk[count++] = (uint8_t)(0x04 | (temp & 7) << 3);
         thunk[count++] = (uint8_t)((temp & 7) << 3 | (base & 7));
-        if ((base & 7) == 5) {
-            thunk[count++] = 0;
-        }
     }
     memcpy(thunk + count, bytes + 1, legacy);
     count += legacy;
@@ -220,6 +223,9 @@ int jumpgs(uint8_t *bytes, uint8_t *run, size_t size) {
         count += gsmove(thunk + count, temp, 1, 0);
     }
     uint8_t *out = newthunk((uint64_t)run, count + 5);
+    if (!out) {
+        return 0;
+    }
     memcpy(out, thunk, count);
     writejump(out + count, (uint64_t)out + count, (uint64_t)run + length);
     writejump(bytes, (uint64_t)run, (uint64_t)out);

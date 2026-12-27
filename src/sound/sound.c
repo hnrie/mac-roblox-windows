@@ -205,7 +205,7 @@ static MAC void *playback_thread(void *argument) {
     HANDLE event = CreateEventW(0, 0, 0, 0);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     DWORD task = 0;
-    AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+    HANDLE priority = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     SetThreadDescription(GetCurrentThread(), L"audio output");
     const AudioFormat format = unit->format;
     int planar = (format.flags & 0x20) != 0;
@@ -345,6 +345,7 @@ static MAC void *playback_thread(void *argument) {
     free(sample_memory);
     free(ring);
     CloseHandle(event);
+    AvRevertMmThreadCharacteristics(priority);
     CoUninitialize();
     InterlockedExchange(&unit->alive, 0);
     WakeByAddressAll((void *)&unit->alive);

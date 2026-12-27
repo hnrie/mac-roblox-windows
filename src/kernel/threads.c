@@ -150,7 +150,7 @@ int suspend_thread_port(uint32_t port) {
                 ResumeThread(handle);
                 break;
             }
-            if ((ok && is_mac_code(registers.Rip)) || tries > 400) {
+            if ((ok && is_mac_code(registers.Rip) && !intrampoline(registers.Rip)) || tries > 400) {
                 thread->hard_suspend_count = 1;
                 break;
             }

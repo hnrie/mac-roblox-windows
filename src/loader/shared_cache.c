@@ -666,6 +666,9 @@ static int patch_cpu_number_stub(uint8_t *bytes, uint8_t *run) {
         result = ((bytes[7] >> 3) & 7) | (bytes[5] == 0x4C ? 8 : 0);
     }
     uint8_t *code = newthunk((uint64_t)run, 16), *cursor = newthunk((uint64_t)run, 16);
+    if (!code || !cursor) {
+        stop_with_error("no room for hook trampolines near %p", (void *)run);
+    }
     int high_register = result >> 3, low_register = result & 7, k = 0;
     int32_t displacement;
     if (high_register) {

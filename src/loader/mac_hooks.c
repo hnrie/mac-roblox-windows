@@ -21,6 +21,9 @@ void replace_mac_function(const char *image, const char *symbol, void *replaceme
         return;
     }
     uint8_t *cursor = newthunk((uint64_t)bytes, 16);
+    if (!cursor) {
+        stop_with_error("no room for hook trampolines near %p", (void *)bytes);
+    }
     static const uint8_t jump_code[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(cursor, jump_code, 6);
     memcpy(cursor + 6, &replacement, 8);
