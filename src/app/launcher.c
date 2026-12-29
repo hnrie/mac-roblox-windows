@@ -69,7 +69,7 @@ void show_file_name(HWND label, const wchar_t *before, const wchar_t *path) {
 }
 
 void add_credit_label(HWND window) {
-    HWND label = CreateWindowW(L"STATIC", CREDIT_TEXT, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 20, 88, 405, 18, window, 0,
+    HWND label = CreateWindowW(L"STATIC", CREDIT_TEXT, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 20, 88, 405, 36, window, 0,
                                GetModuleHandleW(NULL), 0);
     SendMessageW(label, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), 0);
 }
@@ -85,7 +85,7 @@ static DWORD WINAPI launcher_window_thread(LPVOID ready) {
                               .lpszClassName = L"macstarter",
                               .hIcon = LoadIconW(instance, (LPCWSTR)MAKEINTRESOURCEW(1))};
     RegisterClassW(&window_class);
-    int w = 460, h = 155;
+    int w = 460, h = LOADING_WINDOW_HEIGHT;
     g_launcher_window = CreateWindowW(L"macstarter", g_app->title, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                                       (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2,
                                       w, h, 0, 0, instance, 0);

@@ -1,7 +1,11 @@
 #pragma once
 #include "common.h"
 
-#define CREDIT_TEXT L"made by pibbly (@credential_ on discord)"
+#define CREDIT_TEXT                                 \
+    L"made by pibbly (@credential_ on discord)\r\n" \
+    L"actively maintained by .hailey!! (@hailey.moonlio on discord)"
+
+#define LOADING_WINDOW_HEIGHT 175
 
 typedef struct {
     const char *name, *profile, *macdata, *bundle, *binary, *archive, *first_frame;

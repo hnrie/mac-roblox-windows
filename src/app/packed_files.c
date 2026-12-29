@@ -178,7 +178,7 @@ static DWORD WINAPI setup_window_thread(LPVOID context) {
                               .lpszClassName = L"macsetup",
                               .hIcon = LoadIconW(instance, (LPCWSTR)MAKEINTRESOURCEW(1))};
     RegisterClassW(&window_class);
-    int w = 460, h = 155;
+    int w = 460, h = LOADING_WINDOW_HEIGHT;
     g_setup_window = CreateWindowW(L"macsetup", g_app->title, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                                    (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w,
                                    h, 0, 0, instance, 0);
