@@ -2,8 +2,8 @@
 #include "functions.h"
 #include "kernel.h"
 #include "modes.h"
+#include <wchar.h>
 
-#define ROBLOX_PATH "/Applications/Roblox.app/Contents/MacOS/RobloxPlayer"
 #define SETTINGS_FOLDER "\\Users\\player\\Library\\Roblox"
 #define UNLIMITED_FPS "5000"
 
@@ -18,7 +18,6 @@ typedef struct {
 
 extern MacImage *g_main_image;
 extern int g_unresolved_count;
-extern char g_data_folder[MAX_PATH];
 
 char g_files_dir[MAX_PATH];
 int g_is_packed;
@@ -26,11 +25,12 @@ char g_data_folder[MAX_PATH];
 static char g_cache_path[MAX_PATH];
 
 static void print_usage(void) {
-    fprintf(stderr, "usage: macload --root <macOS root dir> --cache <dyld_shared_cache_x86_64h> --data <dir> "
+    fprintf(stderr, "usage: macload [--studio] [place.rbxl|place.rbxlx]\n"
+                    "       macload --root <macOS root dir> --cache <dyld_shared_cache_x86_64h> --data <dir> "
                     "[--bind-only] [-v] <mac path of executable> [args...]\n"
                     "       macload --pack <mac files> <program.exe> <out.exe> [version-upload] [live|beta]\n"
                     "       macload --replace <packed.exe> <program.exe> <out.exe>\n"
-                    "       macload --test <program.exe> [screenshot.png]\n");
+                    "       macload [--studio] --test <program.exe> [screenshot.png]\n");
     ExitProcess(2);
 }
 
@@ -40,16 +40,20 @@ static void use_cache_file(const char *path) {
 }
 
 static int find_files_nearby(void) {
-    static const char *const folders[] = {"macdata", "..\\macdata", "..\\..\\mac-native-data",
-                                          "..\\..\\..\\mac-native-data", "..\\mac-native-data"};
+    char parent[64];
+    snprintf(parent, sizeof parent, "..\\%s", g_app->macdata);
+    const char *const folders[] = {g_app->macdata, parent, "..\\..\\mac-native-data", "..\\..\\..\\mac-native-data",
+                                   "..\\mac-native-data"};
+    size_t count = g_app == &studio ? 2 : sizeof folders / sizeof *folders;
     static const char *const cache_folders[] = {"dyld-mini", "dyld-slim", "dyld"};
     char own_folder[MAX_PATH];
     GetModuleFileNameA(NULL, own_folder, sizeof own_folder);
     *strrchr(own_folder, '\\') = 0;
-    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) {
+    for (size_t i = 0; i < count; i++) {
         char folder[MAX_PATH * 2], cache_path[MAX_PATH * 2];
         snprintf(folder, sizeof folder, "%s\\%s", own_folder, folders[i]);
-        if (!GetFullPathNameA(folder, MAX_PATH, g_files_dir, NULL)) {
+        DWORD length = GetFullPathNameA(folder, MAX_PATH, g_files_dir, NULL);
+        if (!length || length >= MAX_PATH) {
             continue;
         }
         for (size_t k = 0; k < sizeof cache_folders / sizeof *cache_folders; k++) {
@@ -92,11 +96,13 @@ static void write_resource_file(int resource_id, const char *path) {
 }
 
 static void prepare_data_folder(void) {
-    char path[MAX_PATH * 2], local_app_data[MAX_PATH];
-    GetEnvironmentVariableA("LOCALAPPDATA", local_app_data, sizeof local_app_data);
-    snprintf(path, sizeof path, "%s\\MacRoblox", local_app_data);
-    snprintf(g_data_folder, sizeof g_data_folder, "%s", path);
-    CreateDirectoryA(g_data_folder, 0);
+    char local_app_data[MAX_PATH];
+    DWORD length = GetEnvironmentVariableA("LOCALAPPDATA", local_app_data, sizeof local_app_data);
+    if (!length || length >= sizeof local_app_data ||
+        snprintf(g_data_folder, sizeof g_data_folder, "%s\\%s", local_app_data, g_app->profile) >= MAX_PATH ||
+        (!CreateDirectoryA(g_data_folder, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)) {
+        stop_with_error("cannot prepare the %s data folder", g_app->name);
+    }
 }
 
 static int replace_setting(char *text, size_t capacity, const char *key, const char *value) {
@@ -172,24 +178,92 @@ static void prepare_roblox_settings(void) {
     FindClose(search);
 }
 
-static int prepare_double_click_start(StartOptions *options) {
-    static char *arguments[] = {(char *)ROBLOX_PATH, NULL};
-    start_launcher();
+static int place_file(const char *path) {
+    const char *ext = strrchr(path, '.');
+    return ext && (!_stricmp(ext, ".rbxl") || !_stricmp(ext, ".rbxlx"));
+}
+
+void prepare_studio_place(const char *path, wchar_t *guest, int capacity) {
+    char source[1024], documents[MAX_PATH * 2], destination[1024], *name = NULL;
+    DWORD length = GetFullPathNameA(path, sizeof source, source, &name);
+    DWORD attributes = length && length < sizeof source ? GetFileAttributesA(source) : INVALID_FILE_ATTRIBUTES;
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) || !name ||
+        !place_file(name) || strchr(name, ':')) {
+        stop_with_error("Cannot open the local Studio place: %s", path);
+    }
+    snprintf(documents, sizeof documents, "%s\\Users\\player\\Documents\\", g_mac_root);
+    if (!_strnicmp(source, documents, strlen(documents))) {
+        name = source + strlen(documents);
+    } else {
+        const char *ext = strrchr(name, '.');
+        char imported[MAX_PATH];
+        create_folders(documents);
+        for (unsigned copy = 1;; copy++) {
+            int n = copy == 1 ? snprintf(imported, sizeof imported, "%s", name)
+                              : snprintf(imported, sizeof imported, "%.*s (%u)%s", (int)(ext - name), name, copy, ext);
+            if (n < 0 || n >= (int)sizeof imported) {
+                stop_with_error("The Studio place name is too long: %s", name);
+            }
+            snprintf(destination, sizeof destination, "%s%s", documents, imported);
+            if (CopyFileA(source, destination, TRUE)) {
+                break;
+            }
+            DWORD error = GetLastError();
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+                stop_with_error("Cannot import %s into %s (error %lu)", name, documents, error);
+            }
+        }
+        name = destination + strlen(documents);
+    }
+    static const wchar_t prefix[] = L"/Users/player/Documents/";
+    int offset = (int)wcslen(prefix);
+    if (capacity <= offset ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, guest + offset, capacity - offset)) {
+        stop_with_error("The Studio place path is too long");
+    }
+    wmemcpy(guest, prefix, offset);
+    for (wchar_t *p = guest + offset; *p; p++) {
+        if (*p == L'\\') {
+            *p = L'/';
+        }
+    }
+}
+
+static int prepare_double_click_start(StartOptions *options, char *place) {
+    static char program[128], *arguments[] = {program, NULL, NULL};
+    snprintf(program, sizeof program, "/Applications/%s/Contents/MacOS/%s", g_app->bundle, g_app->binary);
+    g_quiet = !is_background_test();
+    prepare_data_folder();
+    start_launcher(place);
     if (!find_mac_files()) {
-        MessageBoxA(NULL,
-                    "The macOS system files were not found.\n\nPut a \"macdata\" folder (with \"root\" and \"dyld\" "
-                    "inside) next to this program. They are Apple's files, so each person has to copy them from their "
-                    "own Mac.",
-                    "Roblox", MB_ICONINFORMATION);
+        char message[300];
+        snprintf(message, sizeof message,
+                 "The macOS system files were not found.\n\nPut a \"%s\" folder (with \"root\" and \"dyld\" "
+                 "inside) from your own Mac next to this program.",
+                 g_app->macdata);
+        if (is_background_test()) {
+            stop_with_error("%s", message);
+        }
+        MessageBoxA(NULL, message, g_app->name, MB_ICONINFORMATION);
         return 0;
     }
-    prepare_data_folder();
-    prepare_roblox_settings();
     g_quiet = 1;
+    if (g_app == &player) {
+        prepare_roblox_settings();
+    } else {
+        static const char *const folders[] = {"Users\\player\\Documents", "Users\\player\\Desktop",
+                                              "Users\\player\\Library", "tmp"};
+        for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) {
+            char path[MAX_PATH * 2];
+            snprintf(path, sizeof path, "%s\\%s\\", g_mac_root, folders[i]);
+            create_folders(path);
+        }
+        arguments[1] = place;
+    }
     *options = (StartOptions){.cache_path = g_cache_path,
                               .data_folder = g_data_folder,
-                              .program = ROBLOX_PATH,
-                              .argument_count = 1,
+                              .program = program,
+                              .argument_count = place ? 2 : 1,
                               .arguments = arguments};
     return 1;
 }
@@ -217,6 +291,10 @@ static void read_command_line(StartOptions *options, int argc, char **argv) {
     }
     if (!g_mac_root[0] || !options->cache_path || !options->data_folder || !options->program) {
         print_usage();
+    }
+    const char *leaf = strrchr(options->program, '/');
+    if (!strcmp(leaf ? leaf + 1 : options->program, studio.binary)) {
+        g_app = &studio;
     }
     snprintf(g_data_folder, sizeof g_data_folder, "%s", options->data_folder);
 }
@@ -296,13 +374,29 @@ static void start_mac_kernel(void) {
 
 static int runtool(int argc, char **argv) {
     if (!strcmp(argv[1], "--pack") && argc >= 5 && argc <= 7) {
+        g_app = program_product(argv[3]);
+        if (!g_app) {
+            return 1;
+        }
         return preparepack(argv[2], argv[3], argv[4], argc > 5 ? argv[5] : "", argc > 6 ? argv[6] : "live") ? 0 : 1;
     }
     if (!strcmp(argv[1], "--replace") && argc == 5) {
+        const Product *old = program_product(argv[2]), *replacement = program_product(argv[3]);
+        if (!old || !replacement || old != replacement) {
+            LOG_ERROR("replace: use a launcher for the same product as the packed program");
+            return 1;
+        }
         return replaceprogram(argv[3], argv[2], argv[4]) ? 0 : 1;
     }
     if (!strcmp(argv[1], "--test") && (argc == 3 || argc == 4)) {
-        return selftest(argv[2], argc == 4 ? argv[3] : NULL);
+        const Product *packed = program_product(argv[2]);
+        if (!packed) {
+            return 1;
+        }
+        if (packed == &studio) {
+            g_app = packed;
+        }
+        return selftest(argv[2], argc == 4 ? argv[3] : NULL, packed != g_app);
     }
     return -1;
 }
@@ -310,13 +404,29 @@ static int runtool(int argc, char **argv) {
 int main(int argc, char **argv) {
     StartOptions options;
     char log_path[MAX_PATH * 2];
+    g_app = program_product(NULL);
+    if (!g_app) {
+        return 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--studio")) {
+        g_app = &studio;
+        argc--;
+        argv++;
+        if (argc > 1 && strcmp(argv[1], "--test") && !(argc == 2 && place_file(argv[1]))) {
+            print_usage();
+        }
+    }
     int code = argc > 1 ? runtool(argc, argv) : -1;
     if (code >= 0) {
         return code;
     }
-    if (argc > 1) {
+    char *place = argc == 2 && place_file(argv[1]) ? argv[1] : NULL;
+    if (place) {
+        g_app = &studio;
+    }
+    if (argc > 1 && !place) {
         read_command_line(&options, argc, argv);
-    } else if (!prepare_double_click_start(&options)) {
+    } else if (!prepare_double_click_start(&options, place)) {
         return 1;
     }
     snprintf(log_path, sizeof log_path, "%s\\macload.log", options.data_folder);
@@ -334,7 +444,7 @@ int main(int argc, char **argv) {
     }
     load_software_graphics();
     start_mac_kernel();
-    if (g_quiet) {
+    if (g_quiet && g_app == &player) {
         start_discord_status();
     }
     LOG_INFO("ready in %llu ms", (unsigned long long)(GetTickCount64() - started));

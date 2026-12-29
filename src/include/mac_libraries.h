@@ -10,6 +10,7 @@
 #define LIBRARY_GL "/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGL.dylib"
 #define LIBRARY_INFO "/usr/lib/system/libsystem_info.dylib"
 #define LIBRARY_IOKIT "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
+#define LIBRARY_IO_SURFACE "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"
 #define LIBRARY_LAUNCH_SERVICES                                                                                    \
     "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/" \
     "LaunchServices"

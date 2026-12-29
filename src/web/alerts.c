@@ -52,7 +52,7 @@ static int show_question(Alert *alert) {
                                .hwndParent = get_game_window(NULL, NULL, NULL),
                                .dwFlags = (get_game_window(NULL, NULL, NULL) ? TDF_POSITION_RELATIVE_TO_WINDOW : 0) |
                                           (alert->button_count > 1 ? TDF_ALLOW_DIALOG_CANCELLATION : 0),
-                               .pszWindowTitle = L"Roblox",
+                               .pszWindowTitle = g_app->title,
                                .pszMainInstruction = alert->title,
                                .pszContent = alert->text,
                                .cButtons = alert->button_count,
@@ -62,7 +62,7 @@ static int show_question(Alert *alert) {
         size_t size = wcslen(alert->title) + wcslen(alert->text) + 3;
         wchar_t *wide_text = malloc(size * 2);
         swprintf(wide_text, size, L"%ls\n\n%ls", alert->title, alert->text);
-        answer = MessageBoxW(config.hwndParent, wide_text, L"Roblox",
+        answer = MessageBoxW(config.hwndParent, wide_text, g_app->title,
                              (alert->button_count > 1 ? MB_OKCANCEL : MB_OK) | MB_ICONQUESTION) == IDOK
                      ? 100
                      : 100 + alert->button_count - 1;

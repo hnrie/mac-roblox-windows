@@ -53,6 +53,7 @@ static wchar_t **g_file_paths;
 static HANDLE *g_file_handles;
 static SRWLOCK *g_file_locks;
 static PackTrailer g_trailer;
+static int g_system_only;
 static volatile LONG g_next_chunk, g_failure;
 static volatile LONG64 g_bytes_written;
 static wchar_t g_target_folder[MAX_PATH];
@@ -87,6 +88,9 @@ static DWORD WINAPI unpack_worker(LPVOID context) {
         LONG index = InterlockedIncrement(&g_next_chunk) - 1;
         if (index >= (LONG)g_trailer.chunks || g_failure) {
             return 0;
+        }
+        if (g_first_job[index] == g_first_job[index + 1]) {
+            continue;
         }
         uint8_t *raw_bytes = malloc(g_chunks[index].raw_size);
         if (!raw_bytes || !decompress_chunk(g_packed_data + g_chunks[index].offset, g_chunks[index].packed_size,
@@ -124,7 +128,7 @@ static DWORD WINAPI unpack_worker(LPVOID context) {
 
 static LRESULT CALLBACK setup_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_CLOSE) {
-        if (MessageBoxW(window, L"Stop setting up Roblox?", L"Roblox", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        if (MessageBoxW(window, L"Stop setup?", g_app->title, MB_YESNO | MB_ICONQUESTION) == IDYES) {
             ExitProcess(1);
         }
         return 0;
@@ -142,8 +146,8 @@ static LRESULT CALLBACK setup_window_proc(HWND window, UINT message, WPARAM wpar
         SendMessageW(g_progress_bar, PBM_SETPOS, percent, 0);
         swprintf(text, 200,
                  g_is_compressing ? L"Almost done: making the files smaller..."
-                                  : L"Setting up Roblox. This happens only once. %d%%",
-                 percent);
+                                  : L"Setting up %ls. This happens only once. %d%%",
+                 g_app->title, percent);
         SetWindowTextW(g_status_text, text);
         const wchar_t *file = g_is_compressing ? NULL : g_current_file;
         size_t folder_length = wcslen(L"\\\\?\\") + wcslen(g_target_folder) + 1;
@@ -175,7 +179,7 @@ static DWORD WINAPI setup_window_thread(LPVOID context) {
                               .hIcon = LoadIconW(instance, (LPCWSTR)MAKEINTRESOURCEW(1))};
     RegisterClassW(&window_class);
     int w = 460, h = 155;
-    g_setup_window = CreateWindowW(L"macsetup", L"Roblox", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+    g_setup_window = CreateWindowW(L"macsetup", g_app->title, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                                    (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w,
                                    h, 0, 0, instance, 0);
     g_status_text =
@@ -210,7 +214,7 @@ static void setup_failed(const char *why) {
     if (is_background_test()) {
         stop_with_error("%s", why);
     }
-    MessageBoxA(g_setup_window, why, "Roblox could not be set up", MB_ICONERROR);
+    MessageBoxA(g_setup_window, why, g_app->name, MB_ICONERROR);
     ExitProcess(1);
 }
 
@@ -228,9 +232,15 @@ static int read_trailer(HANDLE program_file) {
 
 static void choose_target_folder(void) {
     wchar_t local_app_data[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"ROBLOX_FILES_FOLDER", g_target_folder, MAX_PATH)) {
-        GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH);
-        swprintf(g_target_folder, MAX_PATH, L"%ls\\MacRoblox\\files", local_app_data);
+    DWORD length = GetEnvironmentVariableW(L"ROBLOX_FILES_FOLDER", g_target_folder, MAX_PATH);
+    if (!length) {
+        length = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH);
+        if (!length || length >= MAX_PATH ||
+            swprintf(g_target_folder, MAX_PATH, L"%ls\\%hs\\files", local_app_data, g_app->profile) < 0) {
+            setup_failed("Cannot determine the application data folder.");
+        }
+    } else if (length >= MAX_PATH) {
+        setup_failed("The files folder path is too long.");
     }
 }
 
@@ -289,7 +299,7 @@ static void create_empty_file(wchar_t *path, uint64_t size) {
     DeleteFileW(path);
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
-        setup_failed("A file could not be written. Is Roblox already running?");
+        setup_failed("A file could not be written. Is another copy already running?");
     }
     if (size > SPARSE_FILE_SIZE) {
         DWORD returned;
@@ -316,11 +326,23 @@ static FilePiece get_piece(const FileRecord *record, uint32_t index) {
     return piece;
 }
 
+static int include_record(const FileRecord *record) {
+    static const char apps[] = "root/Applications/", preview[] = "dyld-mini/preview.txt";
+    if (!g_system_only) {
+        return 1;
+    }
+    return !(record->name_length >= sizeof apps - 1 && !memcmp(record->name, apps, sizeof apps - 1)) &&
+           !(record->name_length == sizeof preview - 1 && !memcmp(record->name, preview, sizeof preview - 1));
+}
+
 static uint32_t create_files_and_count_jobs(const uint8_t *records) {
     uint32_t job_count = 0;
     FileRecord record;
     for (uint32_t i = 0; i < g_trailer.files; i++) {
         records = read_file_record(records, &record);
+        if (!include_record(&record)) {
+            continue;
+        }
         g_file_paths[i] = make_target_file_path(record.name, record.name_length);
         create_empty_file(g_file_paths[i], record.size);
         for (uint32_t k = 0; k < record.piece_count; k++) {
@@ -338,6 +360,9 @@ static void sort_jobs_by_chunk(const uint8_t *records) {
     }
     for (uint32_t i = 0; i < g_trailer.files; i++) {
         records = read_file_record(records, &record);
+        if (!g_file_paths[i]) {
+            continue;
+        }
         for (uint32_t k = 0; k < record.piece_count; k++) {
             FilePiece piece = get_piece(&record, k);
             UnpackJob *job = &g_jobs[g_first_job[piece.chunk + 1]++];
@@ -349,6 +374,7 @@ static void sort_jobs_by_chunk(const uint8_t *records) {
 
 static int goodindex(const uint8_t *index_data, uint64_t file_size) {
     uint64_t end = g_trailer.index_size, at = (uint64_t)g_trailer.chunks * sizeof(PackChunk);
+    uint64_t included_bytes = 0;
     if (at > end || g_trailer.index_offset > file_size || g_trailer.index_packed_size > file_size - g_trailer.index_offset) {
         return 0;
     }
@@ -369,6 +395,7 @@ static int goodindex(const uint8_t *index_data, uint64_t file_size) {
         if (record.name_length >= MAX_PATH * 2 || rest > end - at - 14) {
             return 0;
         }
+        int included = include_record(&record);
         for (uint32_t k = 0; k < record.piece_count; k++) {
             FilePiece piece = get_piece(&record, k);
             if (piece.chunk >= g_trailer.chunks || piece.chunk_offset > chunks[piece.chunk].raw_size ||
@@ -376,9 +403,13 @@ static int goodindex(const uint8_t *index_data, uint64_t file_size) {
                 piece.length > record.size - piece.file_offset) {
                 return 0;
             }
+            if (included) {
+                included_bytes += piece.length;
+            }
         }
         at += 14 + rest;
     }
+    g_trailer.bytes = included_bytes;
     return 1;
 }
 
@@ -391,6 +422,9 @@ static void check_free_space(const uint8_t *records) {
     FileRecord record;
     for (uint32_t i = 0; i < g_trailer.files; i++) {
         records = read_file_record(records, &record);
+        if (!include_record(&record)) {
+            continue;
+        }
         wchar_t *path = make_target_file_path(record.name, record.name_length);
         DWORD high = 0, low = GetCompressedFileSizeW(path, &high);
         if (low != INVALID_FILE_SIZE || GetLastError() == NO_ERROR) {
@@ -400,8 +434,8 @@ static void check_free_space(const uint8_t *records) {
     }
     if (available.QuadPart + present < needed) {
         char text[200];
-        snprintf(text, sizeof text, "Roblox needs %.1f GB of free space to set itself up. It uses less afterwards.",
-                 (needed - present) / 1e9);
+        snprintf(text, sizeof text, "%s needs %.1f GB of free space to set itself up. It uses less afterwards.",
+                 g_app->name, (needed - present) / 1e9);
         setup_failed(text);
     }
 }
@@ -508,9 +542,9 @@ static void unpack_files(HANDLE program_file) {
 }
 
 static HANDLE wait_for_setup_turn(void) {
-    HANDLE mutex = CreateMutexW(NULL, FALSE, L"MacRobloxSetup");
+    HANDLE mutex = CreateMutexW(NULL, FALSE, g_app == &studio ? L"MacRobloxStudioSetup" : L"MacRobloxSetup");
     if (WaitForSingleObject(mutex, SETUP_WAIT_MS) == WAIT_TIMEOUT) {
-        setup_failed("Another copy of Roblox is still setting up, or got stuck. Restart this PC and try again.");
+        setup_failed("Another copy is still setting up, or got stuck. Restart this PC and try again.");
     }
     return mutex;
 }
@@ -526,8 +560,12 @@ int open_packed_files(char *folder, size_t size) {
         CloseHandle(program_file);
         return 0;
     }
+    g_system_only = g_app == &studio && program_product(NULL) == &player;
     choose_target_folder();
-    WideCharToMultiByte(CP_ACP, 0, g_target_folder, -1, folder, (int)size, NULL, NULL);
+    if (!WideCharToMultiByte(CP_ACP, 0, g_target_folder, -1, folder, (int)size, NULL, NULL) ||
+        strlen(folder) + sizeof "\\dyld-mini\\dyld_shared_cache_x86_64h" > size) {
+        setup_failed("The files folder path is too long.");
+    }
     if (read_unpacked_version() != g_trailer.version) {
         HANDLE mutex = wait_for_setup_turn();
         if (read_unpacked_version() != g_trailer.version) {

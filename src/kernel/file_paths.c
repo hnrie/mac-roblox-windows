@@ -40,7 +40,24 @@ static int compare_by_folder(const void *data, const void *context) {
     return x < y ? -1 : x > y;
 }
 
-void load_links(void) {
+static void add_link(const char *path, const char *target) {
+    static int capacity;
+    if (g_link_count == capacity) {
+        capacity = capacity ? capacity * 2 : 256;
+        g_links = realloc(g_links, (size_t)capacity * sizeof *g_links);
+        if (!g_links) {
+            stop_with_error("out of memory for symbolic links");
+        }
+    }
+    SymbolicLink *link = &g_links[g_link_count++];
+    link->path = path;
+    link->target = target;
+    link->folder_length = strlen(path);
+    link->path_hash = hash_path(path, link->folder_length);
+    link->folder_hash = hash_path(path, (size_t)(strrchr(path, '/') - path));
+}
+
+static void load_system_links(void) {
     char path[MAX_PATH];
     snprintf(path, sizeof path, "%s\\.links.tsv", g_mac_root);
     FILE *file = fopen(path, "rb");
@@ -55,27 +72,55 @@ void load_links(void) {
     count = (long)fread(text, 1, count, file);
     text[count] = 0;
     fclose(file);
-    int capacity = 0;
-    for (long i = 0; i < count; i++) {
-        capacity += text[i] == '\n';
-    }
-    g_links = allocate(capacity + 1, sizeof *g_links);
     for (char *cursor = text; cursor && *cursor;) {
         char *position = strchr(cursor, '\n');
         if (position) {
             *position = 0;
         }
         char *end_text = strchr(cursor, '\t');
-        if (end_text) {
+        if (end_text && *cursor == '/') {
             *end_text = 0;
-            SymbolicLink *k = &g_links[g_link_count++];
-            k->path = cursor;
-            k->target = end_text + 1;
-            k->folder_length = strlen(cursor);
-            k->path_hash = hash_path(cursor, k->folder_length);
-            k->folder_hash = hash_path(cursor, (size_t)(strrchr(cursor, '/') - cursor));
+            add_link(cursor, end_text + 1);
         }
         cursor = position ? position + 1 : NULL;
+    }
+}
+
+static void load_studio_links(void) {
+    char pattern[MAX_PATH * 2];
+    app_path(pattern, sizeof pattern, "\\Contents\\Frameworks\\Qt*.framework");
+    WIN32_FIND_DATAA found;
+    HANDLE search = FindFirstFileA(pattern, &found);
+    if (search == INVALID_HANDLE_VALUE) {
+        LOG_WARNING("no Studio Qt frameworks in %s", pattern);
+        return;
+    }
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            continue;
+        }
+        char folder[512], path[1024], target[512];
+        const char *name = found.cFileName;
+        int length = (int)strcspn(name, ".");
+        snprintf(folder, sizeof folder, "/Applications/%s/Contents/Frameworks/%s", g_app->bundle, name);
+        snprintf(path, sizeof path, "%s/Versions/Current", folder);
+        add_link(copy_string(path), "5");
+        snprintf(path, sizeof path, "%s/Resources", folder);
+        add_link(copy_string(path), "Versions/Current/Resources");
+        snprintf(path, sizeof path, "%s/%.*s", folder, length, name);
+        snprintf(target, sizeof target, "Versions/Current/%.*s", length, name);
+        add_link(copy_string(path), copy_string(target));
+    } while (FindNextFileA(search, &found));
+    FindClose(search);
+}
+
+void load_links(void) {
+    load_system_links();
+    if (g_app == &studio) {
+        load_studio_links();
+    }
+    if (!g_link_count) {
+        return;
     }
     qsort(g_links, g_link_count, sizeof *g_links, compare_by_folder);
     g_link_mask = 1;

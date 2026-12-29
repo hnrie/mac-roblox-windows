@@ -3,6 +3,7 @@
 #include "kernel.h"
 #include "functions.h"
 #include "mac_libraries.h"
+#include "studio.h"
 #include <windowsx.h>
 #include <math.h>
 #include <GL/gl.h>
@@ -47,6 +48,8 @@ static double g_window_origin_x, g_window_origin_y;
 static int g_event_button, g_pointer_inside;
 static double g_warp_delta_x, g_warp_delta_y;
 static int g_active_press;
+static uint64_t g_press_window;
+static int g_press_height;
 static int g_in_mouse_event, g_event_x, g_event_y;
 static double g_event_delta_x, g_event_delta_y;
 static volatile int g_pointer_locked, g_pointer_hidden;
@@ -58,6 +61,8 @@ static HCURSOR get_current_cursor(void);
 static volatile LONG g_ignored_moves, g_lock_count, g_unlock_count, g_warp_count;
 static volatile uint8_t g_keys_down[256];
 static int g_resizing_from_windows;
+static uint32_t g_input_number;
+static int g_input_height;
 #define WM_FIT_TO_APP (WM_APP + 2)
 
 static uint64_t get_mac_app(void) {
@@ -112,6 +117,7 @@ enum {
     INPUT_SCROLL_EVENT,
     INPUT_WINDOW_SIZE,
     INPUT_CLOSE_WINDOW,
+    INPUT_QUIT,
     INPUT_FOCUS_CHANGE
 };
 
@@ -121,6 +127,9 @@ typedef struct {
     wchar_t characters[4];
     int character_count, repeat, width, height;
     double scroll_y, delta_x, delta_y;
+    uint32_t window_number;
+    int client_height;
+    uint64_t window;
 } Input;
 
 static uint64_t read_modifier_keys(void) {
@@ -131,8 +140,9 @@ static uint64_t read_modifier_keys(void) {
     if (GetKeyState(VK_SHIFT) < 0) {
         modifiers |= 1 << 17;
     }
-    if (GetKeyState(VK_CONTROL) < 0 && (GetKeyState(VK_RMENU) >= 0 || g_keys_down[59] || g_keys_down[62])) {
-        modifiers |= 1 << 18;
+    int control = g_app == &studio ? g_keys_down[55] || g_keys_down[54] : g_keys_down[59] || g_keys_down[62];
+    if (GetKeyState(VK_CONTROL) < 0 && (GetKeyState(VK_RMENU) >= 0 || control)) {
+        modifiers |= g_app == &studio ? 1 << 20 : 1 << 18;
     }
     if (GetKeyState(VK_MENU) < 0) {
         modifiers |= 1 << 19;
@@ -199,9 +209,9 @@ static int mac_key_from_windows(int windows_key) {
             return 60;
         case VK_LCONTROL:
         case VK_CONTROL:
-            return 59;
+            return g_app == &studio ? 55 : 59;
         case VK_RCONTROL:
-            return 62;
+            return g_app == &studio ? 54 : 62;
         case VK_LMENU:
         case VK_MENU:
             return 58;
@@ -313,7 +323,7 @@ static void install_event_hooks(void);
 
 static uint64_t make_mouse_event(const Input *input, double time_stamp) {
     static int64_t event_number;
-    NSPoint point = {input->x, (double)g_client_height - input->y};
+    NSPoint point = {input->x, (double)input->client_height - input->y};
     typedef MAC uint64_t (*MakeMouseEvent)(uint64_t, uint64_t, uint64_t, NSPoint, uint64_t, double, int64_t, uint64_t,
                                            int64_t, int64_t, float);
     return ((MakeMouseEvent)objc_msg_send_address)(
@@ -321,7 +331,7 @@ static uint64_t make_mouse_event(const Input *input, double time_stamp) {
         objc_selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:"
                       "clickCount:pressure:"),
         (uint64_t)input->type, point, input->modifiers, time_stamp,
-        (int64_t)objc_send(g_mac_window, "windowNumber", 0, 0, 0, 0), 0, ++event_number, input->clicks, 1.0f);
+        (int64_t)objc_send(input->window, "windowNumber", 0, 0, 0, 0), 0, ++event_number, input->clicks, 1.0f);
 }
 
 static uint64_t make_key_event(const Input *input, double time_stamp) {
@@ -344,7 +354,7 @@ static uint64_t make_key_event(const Input *input, double time_stamp) {
         objc_selector("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:"
                       "charactersIgnoringModifiers:isARepeat:keyCode:"),
         (uint64_t)input->type, (NSPoint){0, 0}, input->modifiers, time_stamp,
-        (int64_t)objc_send(g_mac_window, "windowNumber", 0, 0, 0, 0), 0, text, text, input->repeat, input->code);
+        (int64_t)objc_send(input->window, "windowNumber", 0, 0, 0, 0), 0, text, text, input->repeat, input->code);
 }
 
 static uint64_t make_scroll_event(const Input *input) {
@@ -367,21 +377,25 @@ static uint64_t make_scroll_event(const Input *input) {
 }
 
 static uint64_t find_view_under_pointer(const Input *input) {
-    uint64_t view = objc_send(g_mac_window, "contentView", 0, 0, 0, 0);
-    NSPoint point = {input->x, (double)g_client_height - input->y};
+    uint64_t view = objc_send(input->window, "contentView", 0, 0, 0, 0);
+    NSPoint point = {input->x, (double)input->client_height - input->y};
     typedef MAC uint64_t (*HitTest)(uint64_t, uint64_t, NSPoint);
     return view ? ((HitTest)objc_msg_send_address)(view, objc_selector("hitTest:"), point) : 0;
 }
 
 static void resize_mac_window(const Input *input) {
     g_resizing_from_windows = 1;
-    NSRect frame = objc_send_rect(g_mac_window, "frame");
-    NSRect content = objc_send_rect(objc_send(g_mac_window, "contentView", 0, 0, 0, 0), "frame");
+    NSRect frame = objc_send_rect(input->window, "frame");
+    NSRect content = objc_send_rect(objc_send(input->window, "contentView", 0, 0, 0, 0), "frame");
     double title_bar_height = frame.h > content.h ? frame.h - content.h : 0;
     NSRect wanted = {0, 0, input->width, input->height + title_bar_height};
+    if (g_app == &studio) {
+        wanted.x = frame.x + (frame.w - wanted.w) / 2;
+        wanted.y = frame.y + (frame.h - wanted.h) / 2;
+    }
     ((MAC void (*)(uint64_t, uint64_t, NSRect, int))objc_msg_send_address)(
-        g_mac_window, objc_selector("setFrame:display:"), wanted, 1);
-    content = objc_send_rect(objc_send(g_mac_window, "contentView", 0, 0, 0, 0), "frame");
+        input->window, objc_selector("setFrame:display:"), wanted, 1);
+    content = objc_send_rect(objc_send(input->window, "contentView", 0, 0, 0, 0), "frame");
     LOG_INFO("window: resized to %dx%d, macOS content is now %.0fx%.0f", input->width, input->height, content.w,
              content.h);
     g_resizing_from_windows = 0;
@@ -391,8 +405,8 @@ static int is_app_active(void) {
     return (int)(objc_send(get_mac_app(), "isActive", 0, 0, 0, 0) & 0xFF);
 }
 
-static int is_key_window(void) {
-    return (int)(objc_send(g_mac_window, "isKeyWindow", 0, 0, 0, 0) & 0xFF);
+static int is_key_window(uint64_t window) {
+    return (int)(objc_send(window, "isKeyWindow", 0, 0, 0, 0) & 0xFF);
 }
 
 static void log_mac_screens(void) {
@@ -406,7 +420,7 @@ static void log_mac_screens(void) {
     }
 }
 
-static void change_mac_focus(int is_focused, double time_stamp) {
+static void change_mac_focus(uint64_t window, int is_focused, double time_stamp) {
     g_pointer_inside = 0;
     typedef MAC uint64_t (*MakeOtherEvent)(uint64_t, uint64_t, uint64_t, NSPoint, uint64_t, double, int64_t, uint64_t,
                                            int16_t, int64_t, int64_t);
@@ -417,10 +431,10 @@ static void change_mac_focus(int is_focused, double time_stamp) {
         0);
     objc_send(get_mac_app(), "sendEvent:", event, 0, 0, 0);
     if (is_focused) {
-        objc_send(g_mac_window, "makeKeyAndOrderFront:", 0, 0, 0, 0);
+        objc_send(window, "makeKeyAndOrderFront:", 0, 0, 0, 0);
     }
     LOG_INFO("window: %s; app active %d, key %d", is_focused ? "focused" : "unfocused", is_app_active(),
-             is_key_window());
+             is_key_window(window));
     log_mac_screens();
 }
 
@@ -463,7 +477,7 @@ static void remember_mouse_event(Input *input) {
     if (!is_pointer_movement(input->type)) {
         LOG_INFO("input: type %d at %d,%d clicks %d delta %.0f,%.0f, pointer now %d,%d, locked %d key %d active %d",
                  input->type, input->x, input->y, input->clicks, input->delta_x, input->delta_y, g_pointer_x,
-                 g_pointer_y, g_pointer_locked, is_key_window(), is_app_active());
+                 g_pointer_y, g_pointer_locked, is_key_window(input->window), is_app_active());
     }
 }
 
@@ -472,10 +486,10 @@ static void send_pointer_move(const Input *input, uint64_t event) {
     if (!view) {
         return;
     }
-    if (!g_pointer_inside && is_key_window()) {
+    if (!g_pointer_inside && is_key_window(input->window)) {
         g_pointer_inside = 1;
         objc_send(view, "mouseEntered:", event, 0, 0, 0);
-        objc_send(g_mac_window, "resetCursorRects", 0, 0, 0, 0);
+        objc_send(input->window, "resetCursorRects", 0, 0, 0, 0);
     }
     objc_send(view, "mouseMoved:", event, 0, 0, 0);
 }
@@ -488,6 +502,8 @@ static void send_mouse_input(Input *input, double time_stamp) {
     } else if (event) {
         if (is_button_press(input->type)) {
             g_active_press = input->type;
+            g_press_window = input->window;
+            g_press_height = input->client_height;
         }
         objc_send(get_mac_app(), "sendEvent:", event, 0, 0, 0);
     }
@@ -496,7 +512,7 @@ static void send_mouse_input(Input *input, double time_stamp) {
 
 static void send_key_input(const Input *input, double time_stamp) {
     if (input->type == EVENT_KEY_DOWN && input->windows_key == 'V' && (input->modifiers & (7 << 18)) == 1 << 18 &&
-        pastetext(g_mac_window)) {
+        pastetext(input->window)) {
         return;
     }
     uint64_t event = make_key_event(input, time_stamp);
@@ -518,10 +534,16 @@ static MAC void deliver_input(void *data) {
     install_event_hooks();
     uint64_t pool = objc_send(objc_send(objc_class("NSAutoreleasePool"), "alloc", 0, 0, 0, 0), "init", 0, 0, 0, 0);
     double time_stamp = (double)mach_time_now() / 1e9;
-    if (get_mac_app() && g_mac_window) {
-        NSRect frame = objc_send_rect(g_mac_window, "frame");
+    uint64_t app = get_mac_app();
+    input->window =
+        input->window_number ? objc_send(app, "windowWithWindowNumber:", input->window_number, 0, 0, 0) : g_mac_window;
+    if (!input->window_number) {
+        input->client_height = g_client_height;
+    }
+    if (app && input->window) {
+        NSRect frame = objc_send_rect(input->window, "frame");
         g_window_origin_x = frame.x;
-        g_window_origin_y = GetSystemMetrics(SM_CYSCREEN) - (frame.y + g_client_height);
+        g_window_origin_y = GetSystemMetrics(SM_CYSCREEN) - (frame.y + input->client_height);
         switch (input->kind) {
             case INPUT_MOUSE_EVENT:
                 send_mouse_input(input, time_stamp);
@@ -536,10 +558,13 @@ static MAC void deliver_input(void *data) {
                 resize_mac_window(input);
                 break;
             case INPUT_CLOSE_WINDOW:
-                objc_send(g_mac_window, "performClose:", 0, 0, 0, 0);
+                objc_send(input->window, "performClose:", 0, 0, 0, 0);
+                break;
+            case INPUT_QUIT:
+                objc_send(app, "terminate:", 0, 0, 0, 0);
                 break;
             case INPUT_FOCUS_CHANGE:
-                change_mac_focus(input->type, time_stamp);
+                change_mac_focus(input->window, input->type, time_stamp);
                 break;
         }
     }
@@ -571,6 +596,8 @@ static MAC void deliver_queued_input(void *data) {
 static void add_to_input_queue(Input in);
 
 static void queue_input(Input input) {
+    input.window_number = g_input_number;
+    input.client_height = g_input_height;
     if (input.kind == INPUT_MOUSE_EVENT &&
         (input.type == EVENT_LEFT_DOWN || input.type == EVENT_RIGHT_DOWN || input.type == EVENT_OTHER_DOWN)) {
         Input entry = input;
@@ -596,7 +623,7 @@ static void add_to_input_queue(Input input) {
     Input *entry = g_input_count ? g_input_queue[(g_input_head + g_input_count - 1) % 1024] : NULL;
     int kick = 0;
     if (entry && g_input_count >= 4 && !input.repeat && !entry->repeat && input.kind == INPUT_MOUSE_EVENT &&
-        entry->kind == INPUT_MOUSE_EVENT && entry->type == input.type &&
+        entry->kind == INPUT_MOUSE_EVENT && entry->type == input.type && entry->window_number == input.window_number &&
         (input.type == EVENT_MOVED || input.type == EVENT_LEFT_DRAG || input.type == EVENT_RIGHT_DRAG ||
          input.type == EVENT_OTHER_DRAG)) {
         entry->x = input.x;
@@ -1038,10 +1065,7 @@ static int is_real_mouse_message(HWND window, UINT message, int x, int y) {
     return point.x == x && point.y == y;
 }
 
-static LRESULT CALLBACK game_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (window != g_game_window) {
-        return DefWindowProcW(window, message, wparam, lparam);
-    }
+static LRESULT window_input(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     int x = GET_X_LPARAM(lparam), y = GET_Y_LPARAM(lparam);
     if (is_test_window()) {
         if (message == WM_MOUSEACTIVATE) {
@@ -1078,7 +1102,9 @@ static LRESULT CALLBACK game_window_proc(HWND window, UINT message, WPARAM wpara
             on_focus_lost(window, (HWND)wparam);
             return 0;
         case WM_CLOSE:
-            signal_launcher(1);
+            if (g_app == &player) {
+                signal_launcher(1);
+            }
             queue_input((Input){.kind = INPUT_CLOSE_WINDOW});
             return 0;
         case WM_MOUSEMOVE:
@@ -1128,6 +1154,48 @@ static LRESULT CALLBACK game_window_proc(HWND window, UINT message, WPARAM wpara
             return 0;
     }
     return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void select_studio_window(HWND window, uint64_t guest, uint32_t number, int width, int height) {
+    g_game_window = window;
+    g_mac_window = guest;
+    g_mac_window_id = number;
+    g_client_width = width;
+    g_client_height = height;
+}
+
+LRESULT studio_input(HWND window, uint32_t number, UINT message, WPARAM wparam, LPARAM lparam) {
+    uint32_t previous = g_input_number;
+    int height = g_input_height;
+    RECT client;
+    GetClientRect(window, &client);
+    g_input_height = client.bottom;
+    g_input_number = number;
+    LRESULT result;
+    if (message == WM_STUDIO_QUIT) {
+        queue_input((Input){.kind = INPUT_QUIT});
+        result = 0;
+    } else if (message == WM_SIZE) {
+        if (window == g_game_window) {
+            g_client_width = client.right;
+            g_client_height = client.bottom;
+        }
+        queue_input((Input){.kind = INPUT_WINDOW_SIZE, .width = client.right, .height = client.bottom});
+        result = 0;
+    } else {
+        result = window_input(window, message, wparam, lparam);
+    }
+    g_input_number = previous;
+    g_input_height = height;
+    return result;
+}
+
+static LRESULT CALLBACK game_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (g_app == &studio) {
+        return studio_window_proc(window, message, wparam, lparam);
+    }
+    return window == g_game_window ? window_input(window, message, wparam, lparam)
+                                   : DefWindowProcW(window, message, wparam, lparam);
 }
 
 static int find_gl_function(const char *n);
@@ -1186,7 +1254,8 @@ static DWORD WINAPI game_window_thread(LPVOID context) {
             SetEvent(g_ui_ready);
             continue;
         }
-        if (message.hwnd != g_game_window || message.message < WM_KEYFIRST || message.message > WM_KEYLAST) {
+        if ((message.hwnd != g_game_window && g_app != &studio) || message.message < WM_KEYFIRST ||
+            message.message > WM_KEYLAST) {
             TranslateMessage(&message);
         }
         DispatchMessageW(&message);
@@ -1203,6 +1272,11 @@ static void create_game_window(void) {
         WaitForSingleObject(g_ui_ready, INFINITE);
     }
     ReleaseSRWLockExclusive(&lock);
+}
+
+HWND studio_host(void) {
+    create_game_window();
+    return g_helper_window;
 }
 
 static int find_gl_function(const char *text) {
@@ -1432,7 +1506,9 @@ static void load_windows_opengl(void) {
             count += data != NULL;
         }
         install_texture_filter((void **)g_gl_functions, find_gl_function);
-        install_picture_hooks((void **)g_gl_functions, find_gl_function);
+        if (g_app == &player) {
+            install_picture_hooks((void **)g_gl_functions, find_gl_function);
+        }
         install_texture_hooks((void **)g_gl_functions, find_gl_function);
         LOG_INFO("gl: %d of %d functions available", count, GL_FUNCTION_COUNT);
         wglMakeCurrent(0, 0);
@@ -1719,6 +1795,9 @@ static MAC void hook_release_context(GlContext *context) {
         hook_set_current_context(NULL);
     }
     wglDeleteContext(context->handle);
+    if (g_app == &studio && context->dc != g_helper_dc) {
+        release_studio_viewport(context->dc);
+    }
     hook_release_pixel_format(context->pixel_format);
     DeleteCriticalSection(&context->lock);
     free(context);
@@ -1731,10 +1810,28 @@ static MAC int hook_destroy_context(GlContext *context) {
 
 static MAC int hook_set_surface(GlContext *context, uint32_t connection_id, uint32_t window_id, uint32_t surface_id) {
     LOG_INFO("gl: attach context to window %u surface %u", window_id, surface_id);
+    if (g_app == &studio) {
+        HDC old = context->dc;
+        HDC dc = window_id && surface_id ? attach_studio_viewport(window_id, surface_id, g_pixel_format) : g_helper_dc;
+        if (!dc) {
+            return 10004;
+        }
+        context->dc = dc;
+        if (hook_get_current_context() == context && hook_set_current_context(context)) {
+            context->dc = old;
+            if (dc != g_helper_dc) {
+                release_studio_viewport(dc);
+            }
+            return 10009;
+        }
+        if (old != g_helper_dc) {
+            release_studio_viewport(old);
+        }
+    }
     context->connection_id = connection_id;
     context->window_id = window_id;
     context->surface_id = surface_id;
-    if (!window_id) {
+    if (g_app == &studio || !window_id) {
         return 0;
     }
     if (!g_game_window) {
@@ -1796,6 +1893,9 @@ static MAC int hook_get_surface(GlContext *context, uint32_t *connection_id, uin
 }
 
 static MAC int hook_clear_drawable(GlContext *context) {
+    if (g_app == &studio) {
+        return hook_set_surface(context, 0, 0, 0);
+    }
     context->dc = g_helper_dc;
     if (hook_get_current_context() == context) {
         wglMakeCurrent(context->dc, context->handle);
@@ -1804,8 +1904,8 @@ static MAC int hook_clear_drawable(GlContext *context) {
 }
 
 static MAC int hook_update_context(GlContext *context) {
-    if (context->window_id == g_mac_window_id && g_game_window && g_mac_window && !g_resizing_from_windows &&
-        current_thread()->kind == 0) {
+    if (g_app == &player && context->window_id == g_mac_window_id && g_game_window && g_mac_window &&
+        !g_resizing_from_windows && current_thread()->kind == 0) {
         NSRect rect = objc_send_rect(objc_send(g_mac_window, "contentView", 0, 0, 0, 0), "frame");
         if (rect.w >= 64 && rect.h >= 64 && ((int)rect.w != g_client_width || (int)rect.h != g_client_height)) {
             PostMessageW(g_game_window, WM_FIT_TO_APP, (WPARAM)rect.w, (LPARAM)rect.h);
@@ -1850,8 +1950,7 @@ static MAC int hook_flush_drawable(GlContext *context) {
         }
     }
     static LONG frames;
-    if (InterlockedIncrement(&frames) == 1) {
-        LOG_INFO("gl: first frame presented");
+    if (g_app == &player && InterlockedIncrement(&frames) == 1) {
         signal_launcher(0);
     }
     static LARGE_INTEGER frequency, started, last;
@@ -2295,8 +2394,9 @@ static MAC uint64_t hook_next_event(uint64_t self, uint64_t sel, uint64_t mask, 
             objc_selector(
                 "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:"
                 "pressure:"),
-            (uint64_t)release_type, (NSPoint){g_event_x, (double)g_client_height - g_event_y}, 0,
-            (double)mach_time_now() / 1e9, (int64_t)objc_send(g_mac_window, "windowNumber", 0, 0, 0, 0), 0, 0, 1, 0.0f);
+            (uint64_t)release_type, (NSPoint){g_event_x, (double)g_press_height - g_event_y}, 0,
+            (double)mach_time_now() / 1e9, (int64_t)objc_send(g_press_window, "windowNumber", 0, 0, 0, 0), 0, 0, 1,
+            0.0f);
     }
     return ((MAC uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int))real_next_event)(
         self, sel, mask, until, mode, dequeue);
@@ -2365,6 +2465,9 @@ static MAC int hook_cursor_location(uint32_t connection_id, NSPoint *location_ou
 }
 
 void install_graphics_hooks(void) {
+    if (g_app == &studio) {
+        install_studio_surface_hooks();
+    }
     replace_mac_function(LIBRARY_SKY_LIGHT, "_SLSCurrentInputPointerPosition", hook_pointer_position);
     replace_mac_function(LIBRARY_SKY_LIGHT, "_SLAssociateMouseAndMouseCursorPosition", hook_associate_pointer);
     replace_mac_function(LIBRARY_SKY_LIGHT, "_SLSAssociateMouseAndMouseCursorPosition",

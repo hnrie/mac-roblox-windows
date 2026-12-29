@@ -3,8 +3,6 @@
 #include <winhttp.h>
 
 #define VERSION_HOST L"clientsettingscdn.roblox.com"
-#define VERSION_PATH L"/v2/client-version/MacPlayer"
-#define SPACE_NEEDED (900ull << 20)
 
 typedef struct {
     char number[64];
@@ -14,12 +12,8 @@ typedef struct {
 static char g_new_upload[64];
 static int packing;
 
-static void get_app_path(char *path, const char *inside) {
-    snprintf(path, MAX_PATH, "%s\\Applications\\Roblox.app%s", g_mac_root, inside);
-}
-
-static void get_update_path(char *path, const char *name) {
-    snprintf(path, MAX_PATH, "%s\\update\\%s", g_files_dir, name);
+static void update_bundle(char *path, size_t size, const char *suffix) {
+    snprintf(path, size, "%s\\update\\%s.app%s", g_files_dir, g_app->binary, suffix);
 }
 
 static int read_text_file(const char *path, char *text, size_t size) {
@@ -62,27 +56,27 @@ static int newer(const char *version, const char *other) {
 }
 
 static void pendingfile(char *path) {
-    snprintf(path, MAX_PATH, "%s\\pending.txt", g_files_dir);
+    snprintf(path, MAX_PATH * 2, "%s\\pending.txt", g_files_dir);
 }
 
 void clearpending(void) {
-    char path[MAX_PATH];
+    char path[MAX_PATH * 2];
     pendingfile(path);
     DeleteFileA(path);
     g_new_upload[0] = 0;
 }
 
 static void loadpending(void) {
-    char path[MAX_PATH], previous[MAX_PATH];
+    char path[MAX_PATH * 2], previous[MAX_PATH * 2];
     pendingfile(path);
-    get_app_path(previous, ".previous");
+    app_path(previous, sizeof previous, ".previous");
     if (!file_exists(previous) || !read_text_file(path, g_new_upload, sizeof g_new_upload)) {
         g_new_upload[0] = 0;
     }
 }
 
 static void savepending(const char *upload) {
-    char path[MAX_PATH];
+    char path[MAX_PATH * 2];
     pendingfile(path);
     snprintf(g_new_upload, sizeof g_new_upload, "%s", upload);
     FILE *file = fopen(path, "wb");
@@ -93,9 +87,17 @@ static void savepending(const char *upload) {
 }
 
 int read_roblox_version(char *version, size_t size) {
-    char path[MAX_PATH];
-    get_app_path(path, "\\Contents\\Info.plist");
+    char path[MAX_PATH * 2];
+    app_path(path, sizeof path, "\\Contents\\Info.plist");
     return read_app_version(path, version, size);
+}
+
+int app_installed(void) {
+    char path[MAX_PATH * 2], executable[80];
+    snprintf(executable, sizeof executable, "\\Contents\\MacOS\\%s", g_app->binary);
+    app_path(path, sizeof path, executable);
+    DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 static int read_json_value(const char *json, const char *key, char *value, size_t size) {
@@ -166,7 +168,7 @@ static int fetch_latest_version(RobloxVersion *latest) {
     Download download;
     char json[2048];
     DWORD length = 0, bytes_read = 0;
-    if (!open_download(&download, VERSION_HOST, VERSION_PATH)) {
+    if (!open_download(&download, VERSION_HOST, g_app->version_path)) {
         return 0;
     }
     while (length < sizeof json - 1 &&
@@ -216,8 +218,8 @@ int downloadfile(const wchar_t *const *hosts, int count, const wchar_t *url_path
 static int download_roblox(const RobloxVersion *version, const char *zip_path) {
     static const wchar_t *const hosts[] = {L"setup-aws.rbxcdn.com", L"setup.rbxcdn.com"};
     wchar_t url_path[160], label[160];
-    swprintf(url_path, 160, L"/mac/%hs-RobloxPlayer.zip", version->upload);
-    swprintf(label, 160, L"Updating Roblox to %hs", version->number[0] ? version->number : version->upload);
+    swprintf(url_path, 160, L"/mac/%hs-%hs", version->upload, g_app->archive);
+    swprintf(label, 160, L"Updating %ls to %hs", g_app->title, version->number[0] ? version->number : version->upload);
     return downloadfile(hosts, 2, url_path, zip_path, label);
 }
 
@@ -237,41 +239,58 @@ static int run_and_wait(const char *command, const char *folder) {
     return code == 0;
 }
 
-static int is_mac_program(const char *path) {
-    uint32_t header[2] = {0};
-    FILE *file = fopen(path, "rb");
-    if (!file) {
+static int check_binary(const char *path, int executable) {
+    wchar_t wide[MAX_PATH * 2];
+    uint32_t type = MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, MAX_PATH * 2) ? macho_file_type(wide) : 0;
+    if (!type || (executable && type != MH_EXECUTE)) {
+        LOG_ERROR("missing or invalid x86_64 binary: %s", path);
         return 0;
     }
-    size_t count = fread(header, sizeof header[0], 2, file);
-    fclose(file);
-    return count == 2 && header[0] == MH_MAGIC_64 && header[1] == 0x01000007;
+    return 1;
 }
 
-static int extract_roblox(const RobloxVersion *version, const char *zip_path) {
-    char folder[MAX_PATH], windows[MAX_PATH], command[MAX_PATH * 3], path[MAX_PATH], number[64];
-    get_update_path(folder, "");
-    folder[strlen(folder) - 1] = 0;
+static int extract_roblox(const RobloxVersion *version, const char *folder) {
+    char windows[MAX_PATH], command[MAX_PATH * 3], path[MAX_PATH * 2], number[64];
     GetWindowsDirectoryA(windows, sizeof windows);
-    snprintf(command, sizeof command, "\"%s\\System32\\tar.exe\" -xf \"%s\"", windows, zip_path);
+    const char *omit = g_app == &studio ? " --exclude=Qt*.framework/Qt* --exclude=Qt*.framework/Resources"
+                                          " --exclude=Qt*.framework/Versions/Current"
+                                        : "";
+    snprintf(command, sizeof command, "\"%s\\System32\\tar.exe\" -xf \"%s\"%s", windows, g_app->archive, omit);
     if (!run_and_wait(command, folder)) {
+        LOG_ERROR("cannot unpack %s", g_app->archive);
         return 0;
     }
-    get_update_path(path, "RobloxPlayer.app\\Contents\\MacOS\\RobloxPlayer");
-    if (!is_mac_program(path)) {
+    char executable[80];
+    snprintf(executable, sizeof executable, "\\Contents\\MacOS\\%s", g_app->binary);
+    update_bundle(path, sizeof path, executable);
+    if (!check_binary(path, 1)) {
         return 0;
     }
-    get_update_path(path, "RobloxPlayer.app\\Contents\\Info.plist");
+    update_bundle(path, sizeof path, "\\Contents\\Info.plist");
     if (!read_app_version(path, number, sizeof number) || (version->number[0] && strcmp(number, version->number))) {
+        LOG_ERROR("invalid %s version in %s", g_app->name, path);
         return 0;
     }
-
-    get_update_path(path, "RobloxPlayer.app\\Contents\\MacOS\\RobloxPlayerInstaller.app");
+    if (g_app == &studio) {
+        static const char *const required[] = {"\\Contents\\Frameworks\\QtCore.framework\\Versions\\5\\QtCore",
+                                               "\\Contents\\Frameworks\\QtGui.framework\\Versions\\5\\QtGui",
+                                               "\\Contents\\Frameworks\\QtWidgets.framework\\Versions\\5\\QtWidgets",
+                                               "\\Contents\\Plugins\\Qt5\\platforms\\libqcocoa.dylib",
+                                               "\\Contents\\MacOS\\libfbxsdk.dylib"};
+        for (size_t i = 0; i < sizeof required / sizeof *required; i++) {
+            update_bundle(path, sizeof path, required[i]);
+            if (!check_binary(path, 0)) {
+                return 0;
+            }
+        }
+    }
+    snprintf(executable, sizeof executable, "\\Contents\\MacOS\\%sInstaller.app", g_app->binary);
+    update_bundle(path, sizeof path, executable);
     delete_folder(path);
-    get_update_path(path, "RobloxPlayer.app\\Contents\\Resources\\shaders\\shaders_metal_osx.pack");
+    update_bundle(path, sizeof path, "\\Contents\\Resources\\shaders\\shaders_metal_osx.pack");
     DeleteFileA(path);
     if (!packing) {
-        get_update_path(path, "RobloxPlayer.app");
+        update_bundle(path, sizeof path, "");
         snprintf(command, sizeof command, "\"%s\\System32\\compact.exe\" /c /i /q /s /exe:xpress16k", windows);
         run_and_wait(command, path);
     }
@@ -279,11 +298,11 @@ static int extract_roblox(const RobloxVersion *version, const char *zip_path) {
 }
 
 static int put_in_place(void) {
-    char app[MAX_PATH], previous[MAX_PATH], failed[MAX_PATH], fresh[MAX_PATH];
-    get_app_path(app, "");
-    get_app_path(previous, ".previous");
-    get_app_path(failed, ".failed");
-    get_update_path(fresh, "RobloxPlayer.app");
+    char app[MAX_PATH * 2], previous[MAX_PATH * 2], failed[MAX_PATH * 2], fresh[MAX_PATH * 2];
+    app_path(app, sizeof app, "");
+    app_path(previous, sizeof previous, ".previous");
+    app_path(failed, sizeof failed, ".failed");
+    update_bundle(fresh, sizeof fresh, "");
     const char *aside = g_new_upload[0] && file_exists(previous) ? failed : previous;
     delete_folder(aside);
     int had_one = file_exists(app);
@@ -304,26 +323,32 @@ static int put_in_place(void) {
 
 static int has_free_space(void) {
     ULARGE_INTEGER available;
-    return !GetDiskFreeSpaceExA(g_files_dir, &available, NULL, NULL) || available.QuadPart > SPACE_NEEDED;
+    uint64_t needed = g_app == &studio ? 2ull << 30 : 900ull << 20;
+    return !GetDiskFreeSpaceExA(g_files_dir, &available, NULL, NULL) || available.QuadPart > needed;
 }
 
 static int is_skipped(const RobloxVersion *version) {
-    char path[MAX_PATH], text[64];
+    char path[MAX_PATH * 2], text[64];
     snprintf(path, sizeof path, "%s\\skipped_version.txt", g_files_dir);
     return read_text_file(path, text, sizeof text) && !strcmp(text, version->upload);
 }
 
 static int fetchroblox(const RobloxVersion *version) {
-    char folder[MAX_PATH], zip_path[MAX_PATH];
-    get_update_path(folder, "");
-    folder[strlen(folder) - 1] = 0;
+    char folder[MAX_PATH * 2], zip_path[MAX_PATH * 2];
+    snprintf(folder, sizeof folder, "%s\\update", g_files_dir);
     delete_folder(folder);
-    CreateDirectoryA(folder, NULL);
-    get_update_path(zip_path, "RobloxPlayer.zip");
+    if (!CreateDirectoryA(folder, NULL)) {
+        LOG_ERROR("cannot prepare %s (error %lu)", folder, GetLastError());
+        return 0;
+    }
+    snprintf(zip_path, sizeof zip_path, "%s\\%s", folder, g_app->archive);
     int is_ready = download_roblox(version, zip_path);
     if (is_ready) {
         set_status(L"Unpacking the new version...", 850);
-        is_ready = extract_roblox(version, zip_path) && put_in_place();
+        is_ready = extract_roblox(version, folder) && put_in_place();
+    }
+    if (!is_ready && !stopped()) {
+        LOG_ERROR("could not install %s %s", g_app->name, version->upload);
     }
     delete_folder(folder);
     return is_ready;
@@ -347,15 +372,20 @@ int installroblox(const char *upload) {
 }
 
 void update_roblox(void) {
-    char installed[64] = "none", preview[64], path[MAX_PATH];
+    char installed[64] = "none", preview[64], path[MAX_PATH * 2];
     RobloxVersion latest;
     loadpending();
     if (getenv("ROBLOX_NO_UPDATE") || (is_background_test() && !getenv("ROBLOX_UPDATE_IN_TESTS"))) {
         return;
     }
-    set_status(L"Looking for a new version of Roblox...", 0);
-    read_roblox_version(installed, sizeof installed);
+    set_status(g_app == &studio ? L"Looking for a new version of Roblox Studio..."
+                                : L"Looking for a new version of Roblox...",
+               0);
+    if (app_installed()) {
+        read_roblox_version(installed, sizeof installed);
+    }
     if (!fetch_latest_version(&latest)) {
+        LOG_WARNING("cannot look up the newest %s", g_app->name);
         return;
     }
     snprintf(path, sizeof path, "%s\\dyld-mini\\preview.txt", g_files_dir);
@@ -363,26 +393,32 @@ void update_roblox(void) {
         DeleteFileA(path);
         return;
     }
-    if (is_skipped(&latest) || !has_free_space()) {
+    if (is_skipped(&latest)) {
+        return;
+    }
+    if (!has_free_space()) {
+        LOG_WARNING("not enough space to update %s", g_app->name);
         return;
     }
     if (read_text_file(path, preview, sizeof preview) && !strcmp(preview, installed) &&
         newer(installed, latest.number)) {
         return;
     }
+    snprintf(path, sizeof path, "%s\\Applications", g_mac_root);
+    CreateDirectoryA(path, NULL);
     if (fetchroblox(&latest)) {
         savepending(latest.upload);
     }
 }
 
 int undo_roblox_update(void) {
-    char app[MAX_PATH], previous[MAX_PATH], failed[MAX_PATH], path[MAX_PATH];
+    char app[MAX_PATH * 2], previous[MAX_PATH * 2], failed[MAX_PATH * 2], path[MAX_PATH * 2];
     if (!g_new_upload[0]) {
         return 0;
     }
-    get_app_path(app, "");
-    get_app_path(previous, ".previous");
-    get_app_path(failed, ".failed");
+    app_path(app, sizeof app, "");
+    app_path(previous, sizeof previous, ".previous");
+    app_path(failed, sizeof failed, ".failed");
     if (!file_exists(previous) || !MoveFileA(app, failed)) {
         return 0;
     }
@@ -402,8 +438,8 @@ int undo_roblox_update(void) {
 }
 
 void keep_roblox_update(void) {
-    char previous[MAX_PATH];
-    get_app_path(previous, ".previous");
+    char previous[MAX_PATH * 2];
+    app_path(previous, sizeof previous, ".previous");
     delete_folder(previous);
     clearpending();
 }

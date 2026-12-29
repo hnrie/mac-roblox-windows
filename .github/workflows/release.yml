@@ -152,15 +152,24 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: build-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}
-      - run: ./RobloxTest.exe --test RobloxMac-*.exe "screen-${{ matrix.os }}.png"
+      - id: player
+        run: ./RobloxTest.exe --test RobloxMac-*.exe "screen-${{ matrix.os }}.png"
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+      - name: Check Studio in a separate empty profile
+        run: ./RobloxTest.exe --studio --test RobloxMac-*.exe
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
       - if: always()
-        run: grep -E "speed:|kernel boundary|first frame|shared cache mapped" "$LOCALAPPDATA/MacRoblox/macload.log" || true
-      - if: failure()
+        run: |
+          for app in MacRoblox MacRobloxStudio; do
+            grep -E "speed:|kernel boundary|first frame|studio: painted|shared cache mapped" "$LOCALAPPDATA/$app/macload.log" || true
+          done
+      - if: failure() && steps.player.outcome == 'failure'
         run: cp "$LOCALAPPDATA/MacRoblox/macload.log" macload.log
-      - if: failure()
+      - if: failure() && steps.player.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: log-${{ needs.pick.outputs.channel }}-${{ needs.pick.outputs.version }}-${{ matrix.os }}
@@ -226,9 +235,10 @@ jobs:
           {
             echo "Roblox $VERSION for Mac ($CHANNEL, \`$UPLOAD\`) packed into one Windows program."
             echo
-            echo "Download and run \`RobloxMac-$CHANNEL-$VERSION.exe\`."
+            echo "Run \`RobloxMac-$CHANNEL-$VERSION.exe\` for Player, or \`RobloxMac-$CHANNEL-$VERSION.exe --studio\` for Studio."
+            echo "The first Studio launch downloads the current Mac editor from Roblox into a separate profile."
             echo
-            echo "Start test on Windows Server 2022 and 2025: **passed** ([run]($RUN))."
+            echo "Player and Studio startup on Windows Server 2022 and 2025: **passed** ([run]($RUN))."
           } > notes.md
           program="RobloxMac-$CHANNEL-$VERSION.exe"
           have=$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$program\") | .digest" 2> /dev/null || true)

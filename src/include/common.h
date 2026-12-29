@@ -33,6 +33,8 @@ void write_log(int level, const char *format, ...) __attribute__((format(printf,
 _Noreturn void stop_with_error(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 #define MH_MAGIC_64 0xFEEDFACFu
+#define FAT_CIGAM 0xBEBAFECAu
+#define MH_EXECUTE 2u
 #define LC_REQ_DYLD 0x80000000u
 #define LC_SEGMENT_64 0x19u
 #define LC_SYMTAB 0x2u
@@ -154,6 +156,8 @@ void mark_image_loaded(MacImage *image);
 MacImage *find_image_at(const void *addr);
 const char *describe_address(uint64_t addr, char *out, size_t size);
 
+const mach_header_64 *x86_macho(const uint8_t *data, uint64_t *size);
+uint32_t macho_file_type(const wchar_t *path);
 MacImage *load_macho(const char *mac_path, const char *host, int is_main);
 uint64_t find_macho_entry(MacImage *image);
 

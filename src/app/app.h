@@ -3,15 +3,27 @@
 
 #define CREDIT_TEXT L"made by pibbly (@credential_ on discord)"
 
+typedef struct {
+    const char *name, *profile, *macdata, *bundle, *binary, *archive, *first_frame;
+    const wchar_t *title, *version_path;
+} Product;
+
+extern const Product player, studio;
+extern const Product *g_app;
+const Product *program_product(const char *program);
+void app_path(char *path, size_t size, const char *suffix);
+
 extern char g_files_dir[MAX_PATH];
 extern char g_mac_root[MAX_PATH];
+extern char g_data_folder[MAX_PATH];
 extern int g_is_packed;
 
 int find_mac_files(void);
 int open_packed_files(char *folder, size_t size);
 int decompress_chunk(const void *source, size_t size, void *destination, size_t length);
 
-void start_launcher(void);
+void start_launcher(const char *place);
+void prepare_studio_place(const char *path, wchar_t *guest, int capacity);
 void show_launcher(int visible);
 void set_status(const wchar_t *text, int progress);
 void signal_launcher(int closing);
@@ -31,6 +43,7 @@ void load_software_graphics(void);
 const char *fetchdrivers(const char *folder);
 
 void update_roblox(void);
+int app_installed(void);
 int undo_roblox_update(void);
 void keep_roblox_update(void);
 int read_roblox_version(char *version, size_t size);

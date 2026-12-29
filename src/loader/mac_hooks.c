@@ -428,13 +428,17 @@ static DWORD WINAPI web_missing_thread(LPVOID context) {
     if (getenv("ROBLOX_BACKGROUND_TEST") || InterlockedExchange(&shown, 1)) {
         return 0;
     }
-    MessageBoxW(NULL,
-                L"Roblox wants to show a web page here (for example the \"are you human\" check), but the browser part "
-                L"of Windows it needs (Microsoft Edge WebView2 Runtime) did not start on this PC.\n\n"
-                L"You can install it from Microsoft: search for \"WebView2 Runtime\". Then start Roblox again.\n\n"
-                L"Or sign in without it: choose Sign In, then Quick Sign-in, and approve the code on a phone or PC "
-                L"where you are already signed in.",
-                L"Roblox", MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+    MessageBoxW(
+        NULL,
+        g_app == &studio
+            ? L"Studio needs Microsoft Edge WebView2 Runtime to display this web page. Install the runtime from "
+              L"Microsoft and restart Studio."
+            : L"Roblox wants to show a web page here (for example the \"are you human\" check), but the browser part "
+              L"of Windows it needs (Microsoft Edge WebView2 Runtime) did not start on this PC.\n\n"
+              L"You can install it from Microsoft: search for \"WebView2 Runtime\". Then start Roblox again.\n\n"
+              L"Or sign in without it: choose Sign In, then Quick Sign-in, and approve the code on a phone or PC "
+              L"where you are already signed in.",
+        g_app->title, MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     InterlockedExchange(&shown, 0);
     return 0;
 }
@@ -503,6 +507,26 @@ static MAC uint64_t hook_system_symbol_bundle(uint64_t self, uint64_t sel, uint6
     return image_or_blank(((MacFunction4)real_system_symbol[1])(self, sel, name, description));
 }
 
+static MacFunction5 real_cg_image;
+
+static MAC uint64_t hook_cg_image(uint64_t self, uint64_t sel, uint64_t rect, uint64_t context, uint64_t hints) {
+    uint64_t reps = objc_send(self, "representations", 0, 0, 0, 0);
+    uint64_t rep = objc_send(reps, "firstObject", 0, 0, 0, 0);
+    if (rep && (objc_send(rep, "isKindOfClass:", objc_class("NSISIconImageRep"), 0, 0, 0) & 0xff)) {
+        static uint64_t icon;
+        if (!icon) {
+            uint64_t bundle = objc_send(objc_class("NSBundle"), "mainBundle", 0, 0, 0, 0);
+            uint64_t path =
+                objc_send(bundle, "pathForResource:ofType:", make_mac_string("AppIcon"), make_mac_string("icns"), 0, 0);
+            icon = objc_send(objc_send(objc_class("NSImage"), "alloc", 0, 0, 0, 0), "initWithContentsOfFile:", path, 0,
+                             0, 0);
+        }
+        LOG_TRACE("studio: using the bundle icon in place of an IconServices image");
+        return icon ? real_cg_image(icon, sel, rect, context, hints) : 0;
+    }
+    return real_cg_image(self, sel, rect, context, hints);
+}
+
 void install_objc_hooks(void) {
     install_screen_hooks();
 
@@ -528,6 +552,15 @@ void install_objc_hooks(void) {
     install_alert_hooks();
     installclip();
     install_web_hooks();
+    if (g_app == &studio) {
+        install_studio_view_hooks();
+        real_cg_image = (MacFunction5)((MacFunction4)replace_method)(
+            objc_class("NSImage"), objc_selector("CGImageForProposedRect:context:hints:"), (uint64_t)hook_cg_image,
+            (uint64_t)"@@:^v@@");
+        if (!real_cg_image) {
+            stop_with_error("Studio requires NSImage support in the Mac runtime");
+        }
+    }
     if (getenv("ROBLOX_TEST_PAGE")) {
         run_on_main_queue(12000, open_test_page, NULL);
     }

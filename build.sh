@@ -41,9 +41,13 @@ imports build/dev "$dev" & one=$!
 imports build/release "$release" & two=$!
 wait $one
 wait $two
-(cd src/app && windres dev.rc -O coff -o ../../build/dev/dev.res && windres app.rc -O coff -o ../../build/release/app.res)
+(cd src/app && windres dev.rc -O coff -o ../../build/dev/dev.res &&
+    windres app.rc -O coff -o ../../build/release/app.res &&
+    windres -DROBLOX_STUDIO app.rc -O coff -o ../../build/release/studio.res)
 gcc -static -o build/RobloxTest.exe $dev build/dev/dev.res build/dev/libopengl32_when_used.a -ldelayimp $libraries & one=$!
 gcc -mwindows -static -s -o build/Roblox.exe $release build/release/app.res build/release/libopengl32_when_used.a -ldelayimp $libraries & two=$!
+gcc -mwindows -static -s -o build/RobloxStudio.exe $release build/release/studio.res build/release/libopengl32_when_used.a -ldelayimp $libraries & three=$!
 wait $one
 wait $two
-echo "built build/RobloxTest.exe and build/Roblox.exe"
+wait $three
+echo "built build/RobloxTest.exe, build/Roblox.exe and build/RobloxStudio.exe"

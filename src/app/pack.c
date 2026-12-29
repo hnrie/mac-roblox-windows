@@ -432,7 +432,8 @@ static int excluded(const char *name) {
     const char *slash = strrchr(name, '/'), *leaf = slash ? slash + 1 : name;
     const char *sky = strstr(name, "SkyLight.framework/");
     if (endswith(name, "shaders_metal_osx.pack") || endswith(name, ".rebased") ||
-        strstr(name, "RobloxPlayerInstaller.app/") || (sky && strstr(sky + 19, "/CursorAsset"))) {
+        strstr(name, "RobloxPlayerInstaller.app/") || strstr(name, "RobloxStudioInstaller.app/") ||
+        (sky && strstr(sky + 19, "/CursorAsset"))) {
         return 1;
     }
     int appearance = strstr(name, "SystemAppearance.bundle/") && endswith(name, ".car");
@@ -453,8 +454,8 @@ static int excluded(const char *name) {
     const char *part = name;
     for (int depth = 0; part; depth++) {
         size_t size = strcspn(part, "/");
-        if ((size == 19 && !memcmp(part, "Roblox.app.previous", 19)) ||
-            (size == 17 && !memcmp(part, "Roblox.app.failed", 17)) ||
+        if ((size >= 13 && !memcmp(part + size - 13, ".app.previous", 13)) ||
+            (size >= 11 && !memcmp(part + size - 11, ".app.failed", 11)) ||
             (depth < 3 && size == 6 && !memcmp(part, "player", 6))) {
             return 1;
         }

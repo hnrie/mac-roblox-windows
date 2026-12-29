@@ -10,6 +10,10 @@ static HWND g_launcher_window, g_file_label, g_status_label, g_progress_bar;
 static volatile LONG g_stop_requested;
 static HANDLE g_roblox_process;
 
+static const wchar_t *starting_message(void) {
+    return g_app == &studio ? L"Starting Roblox Studio..." : L"Starting Roblox...";
+}
+
 int is_background_test(void) {
     return getenv("ROBLOX_BACKGROUND_TEST") != NULL;
 }
@@ -22,6 +26,7 @@ void signal_launcher(int closing) {
     static HANDLE handles[2];
     char event_name[64];
     if (!closing) {
+        LOG_INFO("%s", g_app->first_frame);
         stop_loading_reports();
     }
     const char *id = getenv("ROBLOX_RUN_ID");
@@ -81,12 +86,12 @@ static DWORD WINAPI launcher_window_thread(LPVOID ready) {
                               .hIcon = LoadIconW(instance, (LPCWSTR)MAKEINTRESOURCEW(1))};
     RegisterClassW(&window_class);
     int w = 460, h = 155;
-    g_launcher_window = CreateWindowW(L"macstarter", L"Roblox", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+    g_launcher_window = CreateWindowW(L"macstarter", g_app->title, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                                       (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2,
                                       w, h, 0, 0, instance, 0);
     g_file_label = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 20, 14, 405, 18,
                                  g_launcher_window, 0, instance, 0);
-    g_status_label = CreateWindowW(L"STATIC", L"Starting Roblox...", WS_CHILD | WS_VISIBLE, 20, 38, 405, 18,
+    g_status_label = CreateWindowW(L"STATIC", starting_message(), WS_CHILD | WS_VISIBLE, 20, 38, 405, 18,
                                    g_launcher_window, 0, instance, 0);
     g_progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 20, 64, 405, 16,
                                    g_launcher_window, 0, instance, 0);
@@ -134,6 +139,12 @@ static void show_loading_file(void) {
 
 static int find_other_copies(DWORD *pid, int max, int *visible);
 
+static HANDLE studio_marker(DWORD pid, int create) {
+    char name[64];
+    snprintf(name, sizeof name, "Local\\MacRobloxStudio-%lu", pid);
+    return create ? CreateEventA(NULL, TRUE, FALSE, name) : OpenEventA(SYNCHRONIZE, FALSE, name);
+}
+
 typedef struct {
     DWORD *process_ids;
     int count, found;
@@ -166,6 +177,11 @@ static int find_other_copies(DWORD *pid, int max, int *visible) {
             if ((!_wcsicmp(entry.szExeFile, own_name) || !_wcsicmp(entry.szExeFile, L"Roblox (latest).exe") ||
                  !_wcsicmp(entry.szExeFile, L"Roblox Mac.exe")) &&
                 entry.th32ProcessID != GetCurrentProcessId() && count < max) {
+                HANDLE editor = studio_marker(entry.th32ProcessID, 0);
+                if (editor) {
+                    CloseHandle(editor);
+                    continue;
+                }
                 pid[count++] = entry.th32ProcessID;
             }
         }
@@ -178,6 +194,18 @@ static int find_other_copies(DWORD *pid, int max, int *visible) {
 }
 
 static int close_other_copies(void) {
+    if (g_app == &studio) {
+        HANDLE instance = CreateMutexW(NULL, FALSE, L"Local\\MacRobloxStudioLauncher");
+        if (instance && GetLastError() != ERROR_ALREADY_EXISTS) {
+            return 1;
+        }
+        static const wchar_t *const buttons[] = {L"OK"};
+        ask_player(L"Roblox Studio could not start",
+                   instance ? L"Roblox Studio for Mac is already running. Save your work and close it first."
+                            : L"Could not check whether another copy is running.",
+                   1, buttons);
+        return 0;
+    }
     DWORD process_ids[64];
     int has_window, count = find_other_copies(process_ids, 64, &has_window);
     if (!count) {
@@ -205,10 +233,9 @@ static int close_other_copies(void) {
 }
 
 static char *collect_problem_details(DWORD code, const char *when) {
-    char local_app_data[MAX_PATH], path[MAX_PATH + 40], line[2048], cpu[49] = "";
+    char path[MAX_PATH + 40], line[2048], cpu[49] = "";
     size_t capacity = 24000, size = 0;
     char *text = malloc(capacity);
-    GetEnvironmentVariableA("LOCALAPPDATA", local_app_data, sizeof local_app_data);
     for (unsigned i = 0; i < 3; i++) {
         unsigned cpuid_words[4];
         __asm__ volatile("cpuid"
@@ -224,9 +251,9 @@ static char *collect_problem_details(DWORD code, const char *when) {
                  RRF_RT_REG_SZ, NULL, build_text, &build_size);
     build = (DWORD)atoi(build_text);
     size += snprintf(text + size, capacity - size,
-                     "Roblox (Mac on Windows) stopped %s, code %#lx\r\nWindows build %lu, %s, %s\r\n", when, code,
-                     build, cpu, display.DeviceString);
-    snprintf(path, sizeof path, "%s\\MacRoblox\\macload.log", local_app_data);
+                     "%s (Mac on Windows) stopped %s, code %#lx\r\nWindows build %lu, %s, %s\r\n", g_app->name, when,
+                     code, build, cpu, display.DeviceString);
+    snprintf(path, sizeof path, "%s\\macload.log", g_data_folder);
     FILE *file = fopen(path, "r");
     char last[12][300] = {{0}};
     int k = 0, errs = 0;
@@ -250,7 +277,7 @@ static char *collect_problem_details(DWORD code, const char *when) {
             size += snprintf(text + size, capacity - size, "%s\r\n", last[(k + i) % 12]);
         }
     }
-    snprintf(path, sizeof path, "%s\\MacRoblox\\problem.txt", local_app_data);
+    snprintf(path, sizeof path, "%s\\problem.txt", g_data_folder);
     if ((file = fopen(path, "wb"))) {
         fputs(text, file);
         fclose(file);
@@ -281,7 +308,7 @@ static void repair_files(void) {
     if (g_is_packed) {
         DeleteFileA(folder);
     }
-    snprintf(folder, sizeof folder, "%s\\root\\Users\\player", g_files_dir);
+    snprintf(folder, sizeof folder, "%s\\root\\Users\\player%s", g_files_dir, g_app == &studio ? "\\Library" : "");
     SYSTEMTIME now;
     GetLocalTime(&now);
     snprintf(backup, sizeof backup, "%s-%04d%02d%02d-%02d%02d%02d", folder, now.wYear, now.wMonth, now.wDay, now.wHour,
@@ -295,8 +322,10 @@ static void repair_files(void) {
         }
     }
     CreateDirectoryA(folder, 0);
-    strcat(folder, "\\Library");
-    CreateDirectoryA(folder, 0);
+    if (g_app == &player) {
+        strcat(folder, "\\Library");
+        CreateDirectoryA(folder, 0);
+    }
 }
 
 enum { AGAIN = 1, REPAIR = 2, DONE = 0 };
@@ -324,7 +353,9 @@ static int show_problem(DWORD code, int shown) {
     copy_to_clipboard(text);
     free(text);
     static const wchar_t *const buttons[] = {L"Try again", L"Repair", L"Close"};
-    int answer = ask_player(shown ? L"Roblox stopped" : L"Roblox could not start", name_text, 3, buttons);
+    wchar_t title[64];
+    swprintf(title, 64, L"%ls %ls", g_app->title, shown ? L"stopped" : L"could not start");
+    int answer = ask_player(title, name_text, 3, buttons);
     return answer == 0 ? AGAIN : answer == 1 ? REPAIR : DONE;
 }
 
@@ -334,12 +365,12 @@ static LONG CALLBACK report_launcher_crash(EXCEPTION_POINTERS *exception) {
              exception->ExceptionRecord->ExceptionCode,
              (void *)((char *)exception->ExceptionRecord->ExceptionAddress - (char *)GetModuleHandleW(NULL)));
     if (!is_background_test()) {
-        MessageBoxA(NULL, text, "Roblox could not start", MB_ICONERROR);
+        MessageBoxA(NULL, text, g_app->name, MB_ICONERROR);
     }
     ExitProcess(1);
 }
 
-static int run_roblox(void) {
+static int run_roblox(const wchar_t *place) {
     char id[32], event_name[64];
     static int count;
     snprintf(id, sizeof id, "%lu-%d", GetCurrentProcessId(), ++count);
@@ -352,9 +383,8 @@ static int run_roblox(void) {
     }
     SetEnvironmentVariableA("ROBLOX_RUN_ID", id);
     create_loading_status(id);
-    char local_app_data[MAX_PATH], log[MAX_PATH + 40];
-    GetEnvironmentVariableA("LOCALAPPDATA", local_app_data, sizeof local_app_data);
-    snprintf(log, sizeof log, "%s\\MacRoblox\\macload.log", local_app_data);
+    char log[MAX_PATH + 40];
+    snprintf(log, sizeof log, "%s\\macload.log", g_data_folder);
     DeleteFileA(log);
     STARTUPINFOW startup_info = {.cb = sizeof startup_info};
     PROCESS_INFORMATION process_info;
@@ -363,8 +393,12 @@ static int run_roblox(void) {
         .BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &job_limits, sizeof job_limits);
     AllowSetForegroundWindow(ASFW_ANY);
-    wchar_t command[MAX_PATH + 4];
-    swprintf(command, MAX_PATH + 4, L"\"%ls\"", own_path);
+    wchar_t command[MAX_PATH + 1050];
+    if (*place) {
+        swprintf(command, MAX_PATH + 1050, L"\"%ls\" --studio \"%ls\"", own_path, place);
+    } else {
+        swprintf(command, MAX_PATH + 1050, L"\"%ls\"%ls", own_path, g_app == &studio ? L" --studio" : L"");
+    }
     if (!CreateProcessW(own_path, command, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &startup_info,
                         &process_info)) {
         DWORD error = GetLastError();
@@ -394,8 +428,7 @@ static int run_roblox(void) {
         }
         show_loading_file();
         ULONGLONG milliseconds = GetTickCount64() - started;
-        set_status(milliseconds > 25000 ? L"Still starting. The first time can take a minute..."
-                                        : L"Starting Roblox...",
+        set_status(milliseconds > 25000 ? L"Still starting. The first time can take a minute..." : starting_message(),
                    (int)(milliseconds * 1000 / (milliseconds + 4000)));
         if (g_stop_requested) {
             TerminateProcess(process_info.hProcess, 0);
@@ -408,7 +441,7 @@ static int run_roblox(void) {
                 continue;
             }
             static const wchar_t *const buttons[] = {L"Keep waiting", L"Stop and show what happened"};
-            if (ask_player(L"Roblox is taking very long to start", L"No window has opened yet.", 2, buttons)) {
+            if (ask_player(L"Startup is taking a long time", L"No window has opened yet.", 2, buttons)) {
                 TerminateProcess(process_info.hProcess, 0xDEAD);
                 WaitForSingleObject(process_info.hProcess, 5000);
                 break;
@@ -417,7 +450,7 @@ static int run_roblox(void) {
     }
     GetExitCodeProcess(process_info.hProcess, &code);
     show_launcher(0);
-    if (code == 1) {
+    if (code == 1 && g_app == &player) {
         next = DONE;
     } else if (WaitForSingleObject(events[1], 0) == WAIT_OBJECT_0) {
         next = DONE;
@@ -439,7 +472,10 @@ out:
     return next;
 }
 
-void start_launcher(void) {
+void start_launcher(const char *place) {
+    if (g_app == &studio && !studio_marker(GetCurrentProcessId(), 1)) {
+        stop_with_error("cannot mark the Studio process (error %lu)", GetLastError());
+    }
     if (getenv("ROBLOX_RUN_ID")) {
         const char *text = getenv("ROBLOX_TEST_EXIT_CODE");
         if (text) {
@@ -459,6 +495,7 @@ void start_launcher(void) {
         }
     }
     int is_retry = 0;
+    wchar_t document[1024] = L"";
     for (;;) {
         if (!find_mac_files()) {
             if (is_background_test()) {
@@ -466,22 +503,37 @@ void start_launcher(void) {
             }
             show_launcher(0);
             static const wchar_t *const buttons[] = {L"OK"};
-            ask_player(L"This copy of Roblox is not complete",
-                       L"The Mac files that belong inside the program are missing. The copy was probably "
-                       L"interrupted.\n\nCopy \"Roblox Mac.exe\" again and wait until it has finished.",
-                       1, buttons);
+            wchar_t message[400];
+            swprintf(message, 400,
+                     L"Copy the complete %ls Mac program again, or put the Mac files in a \"%hs\" folder beside "
+                     L"this program.",
+                     g_app->title, g_app->macdata);
+            ask_player(L"The macOS files are missing", message, 1, buttons);
             ExitProcess(1);
         }
         show_launcher(1);
         if (!is_retry) {
             start_graphics_check();
             update_roblox();
+            if (!stopped() && g_app == &studio && !app_installed()) {
+                const char *message = "Roblox Studio for Mac is not installed. Allow updates, check your internet "
+                                      "connection and make sure at least 2 GB of free space is available.";
+                if (is_background_test()) {
+                    stop_with_error("%s", message);
+                }
+                show_launcher(0);
+                MessageBoxA(NULL, message, g_app->name, MB_ICONERROR);
+                ExitProcess(1);
+            }
             if (stopped() || !prepare_graphics() || stopped()) {
                 ExitProcess(0);
             }
         }
-        set_status(L"Starting Roblox...", 0);
-        int next = run_roblox();
+        if (place && !*document) {
+            prepare_studio_place(place, document, 1024);
+        }
+        set_status(starting_message(), 0);
+        int next = run_roblox(document);
         if (next == DONE) {
             ExitProcess(0);
         }

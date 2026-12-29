@@ -232,28 +232,13 @@ static cachecommand *imagecommands(const cache *c, int image, int *count) {
 }
 
 static int scanprogram(trimjob *job, const uint8_t *data, uint64_t size) {
-    if (size >= 8 && read32(data) == 0xBEBAFECAu) {
-        uint32_t slices = __builtin_bswap32(read32(data + 4));
-        uint64_t start = 0, length = 0;
-        for (uint32_t i = 0; i < slices && 28 + (uint64_t)i * 20 <= size; i++) {
-            const uint8_t *entry = data + 8 + (uint64_t)i * 20;
-            if (__builtin_bswap32(read32(entry)) == 0x01000007u) {
-                start = __builtin_bswap32(read32(entry + 8));
-                length = __builtin_bswap32(read32(entry + 12));
-            }
-        }
-        if (start > size || length > size - start) {
-            return 0;
-        }
-        data += start;
-        size = length;
-    }
-    if (size < 32 || read32(data) != MH_MAGIC_64 || read32(data + 20) > size - 32) {
+    const mach_header_64 *header = x86_macho(data, &size);
+    if (!header) {
         return 0;
     }
-    const uint8_t *command = data + 32;
-    uint32_t left = read32(data + 20);
-    for (uint32_t i = 0; i < read32(data + 16); i++) {
+    const uint8_t *command = (const uint8_t *)(header + 1);
+    uint32_t left = header->sizeofcmds;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
         uint32_t length = left < 8 ? 0 : read32(command + 4);
         if (length < 8 || length > left || !keepdependency(job, command, read32(command), length)) {
             return 0;

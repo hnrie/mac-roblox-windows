@@ -253,6 +253,65 @@ static void run_rebase_opcodes(MacImage *image, const uint8_t *bytes, const uint
 #undef REBASE_POINTER
 }
 
+const mach_header_64 *x86_macho(const uint8_t *data, uint64_t *size) {
+    if (*size < sizeof(mach_header_64)) {
+        return NULL;
+    }
+    const uint32_t *words = (const uint32_t *)data;
+    if (words[0] == FAT_CIGAM) {
+        uint32_t count = __builtin_bswap32(words[1]);
+        if (count > (*size - 8) / 20) {
+            return NULL;
+        }
+        uint64_t start = 0, length = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t *entry = words + 2 + (uint64_t)i * 5;
+            if (__builtin_bswap32(entry[0]) == GUEST_CPU) {
+                start = __builtin_bswap32(entry[2]);
+                length = __builtin_bswap32(entry[3]);
+                break;
+            }
+        }
+        if (start > *size || length < sizeof(mach_header_64) || length > *size - start) {
+            return NULL;
+        }
+        data += start;
+        *size = length;
+    }
+    const mach_header_64 *header = (const void *)data;
+    if (header->magic != MH_MAGIC_64 || header->cputype != GUEST_CPU || header->sizeofcmds > *size - sizeof *header ||
+        !header->ncmds || header->ncmds > header->sizeofcmds / sizeof(load_command)) {
+        return NULL;
+    }
+    return header;
+}
+
+uint32_t macho_file_type(const wchar_t *path) {
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    uint32_t magic, type = 0;
+    DWORD read;
+    LARGE_INTEGER length;
+    if (ReadFile(file, &magic, sizeof magic, &read, NULL) && read == sizeof magic &&
+        (magic == MH_MAGIC_64 || magic == FAT_CIGAM) && GetFileSizeEx(file, &length)) {
+        HANDLE section = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+        const uint8_t *data = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
+        if (data) {
+            uint64_t size = length.QuadPart;
+            const mach_header_64 *header = x86_macho(data, &size);
+            type = header ? header->filetype : 0;
+            UnmapViewOfFile(data);
+        }
+        if (section) {
+            CloseHandle(section);
+        }
+    }
+    CloseHandle(file);
+    return type;
+}
+
 static uint8_t *read_whole_file(const char *host, size_t *length) {
     HANDLE handle = CreateFileA(host, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -286,32 +345,18 @@ MacImage *load_macho(const char *mac_path, const char *host, int is_main) {
     if (!file) {
         return NULL;
     }
-    uint8_t *file_data = file;
-    size_t molen = length;
-    if (*(uint32_t *)file == 0xBEBAFECAu) {
-        uint32_t count = __builtin_bswap32(*(uint32_t *)(file + 4));
-        file_data = NULL;
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t *words = (uint32_t *)(file + 8 + i * 20);
-            if (__builtin_bswap32(words[0]) == GUEST_CPU) {
-                file_data = file + __builtin_bswap32(words[2]);
-                molen = __builtin_bswap32(words[3]);
-            }
-        }
-        if (!file_data) {
-            stop_with_error("%s has no x86_64 slice", mac_path);
-        }
-    }
-    mach_header_64 *mach_header = (mach_header_64 *)file_data;
-    if (mach_header->magic != MH_MAGIC_64 || mach_header->cputype != GUEST_CPU) {
+    uint64_t molen = length;
+    const mach_header_64 *mach_header = x86_macho(file, &molen);
+    if (!mach_header) {
         stop_with_error("%s is not an x86_64 Mach-O", mac_path);
     }
+    const uint8_t *file_data = (const uint8_t *)mach_header;
     uint64_t low = ~0ull, high = 0;
-    uint8_t *bytes = file_data + sizeof *mach_header;
+    const uint8_t *bytes = file_data + sizeof *mach_header;
     for (uint32_t i = 0; i < mach_header->ncmds; i++) {
-        load_command *command = (load_command *)bytes;
+        const load_command *command = (const void *)bytes;
         if (command->cmd == LC_SEGMENT_64) {
-            segment_command_64 *segment = (void *)command;
+            const segment_command_64 *segment = (const void *)command;
             if (strncmp(segment->segname, "__PAGEZERO", 16)) {
                 if (segment->vmaddr < low) {
                     low = segment->vmaddr;
@@ -338,9 +383,9 @@ MacImage *load_macho(const char *mac_path, const char *host, int is_main) {
     image->offset = (int64_t)((uint64_t)base - low);
     bytes = file_data + sizeof *mach_header;
     for (uint32_t i = 0; i < mach_header->ncmds; i++) {
-        load_command *command = (load_command *)bytes;
+        const load_command *command = (const void *)bytes;
         if (command->cmd == LC_SEGMENT_64) {
-            segment_command_64 *segment = (void *)command;
+            const segment_command_64 *segment = (const void *)command;
             if (segment->filesize) {
                 if (segment->fileoff + segment->filesize > molen) {
                     stop_with_error("%s segment past end of file", mac_path);
@@ -453,46 +498,47 @@ static void expand_library_path(char *out, size_t size, const char *path, MacIma
     }
 }
 
-MacImage *find_disk_library(MacImage *from, const char *path) {
-    char cand[1024], host[MAX_PATH];
-    if (!strncmp(path, "@rpath/", 7)) {
-        mach_header_64 *mach_header = (mach_header_64 *)from->header;
-        uint8_t *bytes = from->header + sizeof *mach_header;
-        for (uint32_t i = 0; i < mach_header->ncmds; i++) {
-            load_command *command = (load_command *)bytes;
-            if (command->cmd == LC_RPATH) {
-                char resolved_path[1024];
-                expand_library_path(resolved_path, sizeof resolved_path, (char *)command + ((uint32_t *)command)[2],
-                                    from);
-                snprintf(cand, sizeof cand, "%s/%s", resolved_path, path + 7);
-
-                for (char *text; (text = strstr(cand, "/../"));) {
-                    char *cursor = text - 1;
-                    while (cursor > cand && *cursor != '/') {
-                        cursor--;
-                    }
-                    memmove(cursor, text + 3, strlen(text + 3) + 1);
-                }
-                mac_path_to_host(cand, host, sizeof host);
-                if (GetFileAttributesA(host) != INVALID_FILE_ATTRIBUTES) {
-                    MacImage *image = load_macho(cand, host, 0);
-                    if (image) {
-                        fix_up_macho(image);
-                        mark_image_loaded(image);
-                        return image;
-                    }
-                }
-            }
-            bytes += command->cmdsize;
-        }
-        return NULL;
-    }
-    expand_library_path(cand, sizeof cand, path, from);
-    mac_path_to_host(cand, host, sizeof host);
-    MacImage *image = load_macho(cand, host, 0);
-    if (image) {
-        fix_up_macho(image);
+static MacImage *load_disk_library(char *path) {
+    char host[2048];
+    resolve_links(path, 1024, 0);
+    mac_path_to_host(path, host, sizeof host);
+    MacImage *image = load_macho(path, host, 0);
+    if (image && !image->loaded) {
         mark_image_loaded(image);
+        fix_up_macho(image);
     }
     return image;
+}
+
+static MacImage *search_rpaths(MacImage *from, const char *suffix) {
+    const mach_header_64 *header = (const void *)from->header;
+    const uint8_t *bytes = from->header + sizeof *header;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const load_command *command = (const void *)bytes;
+        if (command->cmd == LC_RPATH) {
+            char folder[1024], path[1024];
+            expand_library_path(folder, sizeof folder, (const char *)bytes + ((const uint32_t *)bytes)[2], from);
+            if (snprintf(path, sizeof path, "%s/%s", folder, suffix) < (int)sizeof path) {
+                MacImage *image = load_disk_library(path);
+                if (image) {
+                    return image;
+                }
+            }
+        }
+        bytes += command->cmdsize;
+    }
+    return NULL;
+}
+
+MacImage *find_disk_library(MacImage *from, const char *path) {
+    if (!strncmp(path, "@rpath/", 7)) {
+        MacImage *image = search_rpaths(from, path + 7);
+        if (!image && from != g_main_image && g_main_image) {
+            image = search_rpaths(g_main_image, path + 7);
+        }
+        return image;
+    }
+    char candidate[1024];
+    expand_library_path(candidate, sizeof candidate, path, from);
+    return load_disk_library(candidate);
 }

@@ -29,7 +29,7 @@ static void get_driver_path(char *path, size_t size, const char *name) {
         return;
     }
     GetEnvironmentVariableA("LOCALAPPDATA", local_app_data, sizeof local_app_data);
-    snprintf(path, size, "%s\\MacRoblox\\software_graphics\\%s", local_app_data, name);
+    snprintf(path, size, "%s\\%s\\software_graphics\\%s", local_app_data, g_app->profile, name);
 }
 
 static int can_create_mac_context(HDC device_context) {
@@ -231,12 +231,14 @@ static int does_player_accept_slow_mode(void) {
     if (is_background_test() || file_exists(marker_path)) {
         return 1;
     }
-    swprintf(text, 700,
-             L"The graphics card here (%hs) does not offer the OpenGL version Roblox needs, so the processor has to "
-             L"draw the picture. The menus work, but games can be very slow.\n\nOn a normal PC, updating the graphics "
-             L"driver usually fixes this. In a virtual machine this is as good as it gets.",
-             g_check.card_name);
-    if (ask_player(L"Roblox will run in slow mode", text, 2, buttons)) {
+    swprintf(
+        text, 700,
+        L"The graphics card here (%hs) does not offer the OpenGL version %ls needs, so the processor has to "
+        L"draw the picture. The menus work, but 3D scenes can be very slow.\n\nOn a normal PC, updating the graphics "
+        L"driver usually fixes this. In a virtual machine this is as good as it gets.",
+        g_check.card_name, g_app->title);
+    if (ask_player(g_app == &studio ? L"Roblox Studio will run in slow mode" : L"Roblox will run in slow mode", text, 2,
+                   buttons)) {
         return 0;
     }
     write_driver_file(marker_path, (const uint8_t *)"1", 1);
@@ -262,7 +264,8 @@ int prepare_graphics(void) {
         }
         LOG_ERROR("slow-mode graphics: %s", problem);
         static const wchar_t *const buttons[] = {L"Close"};
-        ask_player(L"This graphics card cannot run Roblox",
+        ask_player(g_app == &studio ? L"This graphics card cannot run Roblox Studio"
+                                    : L"This graphics card cannot run Roblox",
                    L"It does not offer OpenGL 4.1, and the files for drawing with the processor could not be "
                    L"downloaded. Check the internet connection and the free disk space.",
                    1, buttons);

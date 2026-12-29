@@ -437,6 +437,16 @@ static void follow_mac_view(WebPage *page) {
                    convert_rect(area, "convertRect:toView:", convert_rect(area, "bounds", frame, 0), 0), 0),
                content_frame = convert_rect(mac_window, "frame", frame, 0);
         double left = bounds.x - content_frame.x, upper = client_height - (bounds.y - content_frame.y) - bounds.h;
+        if (g_app == &studio && game_window != mac_window) {
+            if (bounds.w > client_width) {
+                bounds.w = client_width;
+            }
+            if (bounds.h > client_height) {
+                bounds.h = client_height;
+            }
+            left = (client_width - bounds.w) / 2;
+            upper = (client_height - bounds.h) / 2;
+        }
         rect =
             (RECT){(LONG)(left + .5), (LONG)(upper + .5), (LONG)(left + bounds.w + .5), (LONG)(upper + bounds.h + .5)};
         if (rect.left < 0) {

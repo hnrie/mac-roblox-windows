@@ -37,17 +37,6 @@ static int copytree(const wchar_t *from, const wchar_t *to) {
     return is_good;
 }
 
-static int ismacho(const wchar_t *path) {
-    uint32_t header[2] = {0};
-    FILE *file = _wfopen(path, L"rb");
-    if (!file) {
-        return 0;
-    }
-    size_t count = fread(header, 4, 2, file);
-    fclose(file);
-    return count == 2 && header[0] == MH_MAGIC_64 && header[1] == 0x01000007;
-}
-
 static void findprograms(const wchar_t *folder, char ***list, int *count) {
     wchar_t pattern[1100], path[1100];
     WIN32_FIND_DATAW found;
@@ -65,7 +54,7 @@ static void findprograms(const wchar_t *folder, char ***list, int *count) {
             findprograms(path, list, count);
         } else {
             char text[1100];
-            if (WideCharToMultiByte(CP_UTF8, 0, path, -1, text, sizeof text, 0, 0) && ismacho(path)) {
+            if (macho_file_type(path) && WideCharToMultiByte(CP_UTF8, 0, path, -1, text, sizeof text, 0, 0)) {
                 char *plain = text + 4;
                 if (!strncmp(text, "\\\\?\\UNC\\", 8)) {
                     plain = text + 6;
@@ -145,7 +134,7 @@ static char *readtext(const char *path) {
 static void printlog(const char *log) {
     char *text = readtext(log);
     size_t length = strlen(text), from = length > 6000 ? length - 6000 : 0;
-    LOG_WARNING("Roblox stopped before drawing, the log ends with:");
+    LOG_WARNING("%s stopped before drawing, the log ends with:", g_app->name);
     fwrite(text + from, 1, length - from, stderr);
     fflush(stderr);
     free(text);
@@ -167,7 +156,7 @@ static void addprinted(const char *log, const char *loaded) {
     free(text);
 }
 
-static void tryroblox(const char *work, const char *macfiles, const char *fetched, const char *loaded) {
+static int tryroblox(const char *work, const char *macfiles, const char *fetched, const char *loaded) {
     char folder[MAX_PATH * 2], program[MAX_PATH * 3], own[MAX_PATH * 2], data[MAX_PATH * 3], full[MAX_PATH * 3];
     char source[MAX_PATH * 2], local[MAX_PATH], log[MAX_PATH * 2];
     snprintf(folder, sizeof folder, "%s.probe", work);
@@ -176,14 +165,14 @@ static void tryroblox(const char *work, const char *macfiles, const char *fetche
     GetModuleFileNameA(NULL, own, sizeof own);
     snprintf(program, sizeof program, "%s\\probe.exe", folder);
     CopyFileA(own, program, FALSE);
-    snprintf(data, sizeof data, "%s\\macdata", folder);
+    snprintf(data, sizeof data, "%s\\%s", folder, g_app->macdata);
     junction(data, work);
     snprintf(full, sizeof full, "%s\\dyld", macfiles);
     GetFullPathNameA(full, sizeof source, source, NULL);
     snprintf(full, sizeof full, "%s\\dyld", work);
     junction(full, source);
     GetEnvironmentVariableA("LOCALAPPDATA", local, sizeof local);
-    snprintf(log, sizeof log, "%s\\MacRoblox\\macload.log", local);
+    snprintf(log, sizeof log, "%s\\%s\\macload.log", local, g_app->profile);
     DeleteFileA(log);
     DeleteFileA(fetched);
     DeleteFileA(loaded);
@@ -199,14 +188,16 @@ static void tryroblox(const char *work, const char *macfiles, const char *fetche
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
     STARTUPINFOA startup_info = {.cb = sizeof startup_info};
     PROCESS_INFORMATION process_info;
-    if (CreateProcessA(program, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &startup_info, &process_info)) {
+    char command[] = "probe.exe --studio";
+    int drawing = 0;
+    if (CreateProcessA(program, g_app == &studio ? command : NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL,
+                       &startup_info, &process_info)) {
         AssignProcessToJobObject(job, process_info.hProcess);
         ResumeThread(process_info.hThread);
         ULONGLONG end = GetTickCount64() + 600000;
-        int drawing = 0;
         while (GetTickCount64() < end && WaitForSingleObject(process_info.hProcess, 2000) == WAIT_TIMEOUT) {
             char *text = readtext(log);
-            if (!drawing && strstr(text, "first frame")) {
+            if (!drawing && strstr(text, g_app->first_frame)) {
                 drawing = 1;
                 end = GetTickCount64() + 60000;
             }
@@ -217,6 +208,8 @@ static void tryroblox(const char *work, const char *macfiles, const char *fetche
         if (!drawing) {
             printlog(log);
         }
+    } else {
+        LOG_ERROR("cannot start the %s probe (error %lu)", g_app->name, GetLastError());
     }
     CloseHandle(job);
     Sleep(3000);
@@ -229,6 +222,7 @@ static void tryroblox(const char *work, const char *macfiles, const char *fetche
     RemoveDirectoryA(data);
     RemoveDirectoryA(full);
     delete_folder(folder);
+    return drawing;
 }
 
 static int listed(const char *text, const char *name) {
@@ -270,7 +264,7 @@ static int addmissing(const cache *full, const char *mini, const char *fetched, 
             wanted = strcmp((*list)[k], full->paths[i]) != 0;
         }
         if (wanted) {
-            LOG_INFO("Roblox also needs %s", full->paths[i]);
+            LOG_INFO("%s also needs %s", g_app->name, full->paths[i]);
             *list = realloc(*list, (*count + 1) * sizeof **list);
             (*list)[(*count)++] = copy_string(full->paths[i]);
             added++;
@@ -293,9 +287,13 @@ static int completelibraries(const char *work, const char *macfiles, const char 
     }
     int is_good = 1;
     for (int round = 0; is_good && round < 16; round++) {
-        LOG_INFO("trying Roblox to find libraries it needs, round %d", round + 1);
-        tryroblox(work, macfiles, fetched, loaded);
+        LOG_INFO("trying %s to find libraries it needs, round %d", g_app->name, round + 1);
+        int drawing = tryroblox(work, macfiles, fetched, loaded);
         if (!addmissing(&full, mini, fetched, loaded, list, count)) {
+            if (g_app == &studio && !drawing) {
+                LOG_ERROR("Studio did not draw its main window with this set of Mac files");
+                is_good = 0;
+            }
             break;
         }
         is_good = trimcache(cachepath, mini, (const char *const *)*list, *count);
@@ -335,21 +333,21 @@ static int assemble(const char *macfiles, const char *work, const char *upload, 
     CreateDirectoryA(path, NULL);
     snprintf(chosen, sizeof chosen, "%s", upload);
     if (!chosen[0] && !latestupload(chosen, sizeof chosen)) {
-        LOG_ERROR("cannot look up the newest Roblox");
+        LOG_ERROR("cannot look up the newest %s", g_app->name);
         return 0;
     }
-    LOG_INFO("downloading Roblox %s", chosen);
+    LOG_INFO("downloading %s %s", g_app->name, chosen);
     if (!installroblox(chosen) || !read_roblox_version(version, sizeof version)) {
-        LOG_ERROR("cannot download Roblox %s", chosen);
+        LOG_ERROR("cannot download %s %s", g_app->name, chosen);
         return 0;
     }
     char **programs = NULL;
     int count = 0;
-    snprintf(path, sizeof path, "%s\\Applications\\Roblox.app", g_mac_root);
+    app_path(path, sizeof path, "");
     towide(path, from, 1024);
     findprograms(from, &programs, &count);
     snprintf(path, sizeof path, "%s\\dyld\\dyld_shared_cache_x86_64h", macfiles);
-    LOG_INFO("trimming Apple's libraries for Roblox %s (%d programs)", version, count);
+    LOG_INFO("trimming Apple's libraries for %s %s (%d programs)", g_app->name, version, count);
     int is_good = count && trimcache(path, mini, (const char *const *)programs, count) && makepatches(path, mini) &&
                   copyone(macfiles, "commpage.bin", mini) && copyone(macfiles, "macos.txt", mini);
     is_good = is_good && completelibraries(work, macfiles, path, mini, &programs, &count);
@@ -369,7 +367,7 @@ static int assemble(const char *macfiles, const char *work, const char *upload, 
 int preparepack(const char *macfiles, const char *program, const char *out, const char *upload, const char *channel) {
     char target[MAX_PATH * 2], work[MAX_PATH * 2];
     DWORD length = GetFullPathNameA(out, sizeof target, target, NULL);
-    if (!length || length >= sizeof target) {
+    if (!length || length + sizeof ".work\\root" > sizeof g_mac_root) {
         LOG_ERROR("cannot use the output path %s", out);
         return 0;
     }
@@ -380,10 +378,10 @@ int preparepack(const char *macfiles, const char *program, const char *out, cons
     if (is_good) {
         char iconed[MAX_PATH * 3], icns[MAX_PATH * 3];
         snprintf(iconed, sizeof iconed, "%s.program", target);
-        snprintf(icns, sizeof icns, "%s\\root\\Applications\\Roblox.app\\Contents\\Resources\\AppIcon.icns", work);
+        app_path(icns, sizeof icns, "\\Contents\\Resources\\AppIcon.icns");
         is_good = CopyFileA(program, iconed, FALSE);
         if (is_good && !seticon(iconed, icns)) {
-            LOG_WARNING("Roblox's icon could not be put on the program, it keeps the plain one");
+            LOG_WARNING("%s's icon could not be put on the program, it keeps the plain one", g_app->name);
         }
         LOG_INFO("packing %s", target);
         is_good = is_good && packprogram(iconed, work, target);

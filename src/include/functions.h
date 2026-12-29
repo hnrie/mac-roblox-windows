@@ -6,6 +6,7 @@ void start_discord_status(void);
 
 void install_graphics_hooks(void);
 void install_screen_hooks(void);
+void install_studio_view_hooks(void);
 void log_input_state(void);
 
 void choose_graphics_card(void);
@@ -46,6 +47,8 @@ void request_event_worker(int bucket);
 void request_workloop_worker(void *queue_handle, int qos);
 
 void install_window_server_hooks(void);
+RECT surface_bounds(uint32_t surface_id);
+void resize_studio_viewport(uint32_t surface_id);
 
 uint8_t *newthunk(uint64_t target, int size);
 int intrampoline(uint64_t rip);

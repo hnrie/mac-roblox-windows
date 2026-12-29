@@ -46,9 +46,11 @@ void report_loading_file(const char *path) {
     if (!shown) {
         return;
     }
-    static const char app_folder[] = "/Applications/Roblox.app/Contents/";
-    if (!strncmp(path, app_folder, sizeof app_folder - 1)) {
-        path += sizeof app_folder - 1;
+    if (!strncmp(path, "/Applications/", 14)) {
+        const char *contents = strstr(path, "/Contents/");
+        if (contents) {
+            path = contents + strlen("/Contents/");
+        }
     }
     size_t length = strlen(path);
     if (length > STATUS_SIZE - 2) {

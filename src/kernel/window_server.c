@@ -217,6 +217,11 @@ static MAC int hook_return_ok(void) {
 static CGRect g_surface_bounds[256];
 static uint64_t g_surface_color_spaces[256];
 
+RECT surface_bounds(uint32_t surface_id) {
+    CGRect r = g_surface_bounds[surface_id & 255];
+    return (RECT){(LONG)r.x, (LONG)r.y, (LONG)(r.x + r.w), (LONG)(r.y + r.h)};
+}
+
 static MAC int hook_set_surface_color_space(uint32_t connection_id, uint32_t window_id, uint32_t surface_id,
                                             uint64_t color_space) {
     (void)connection_id;
@@ -267,8 +272,12 @@ static MAC int hook_get_surface_resolution(uint32_t connection_id, uint32_t wind
 
 static MAC int hook_set_surface_bounds(uint32_t connection_id, uint32_t window_id, uint32_t surface_id, CGRect rect) {
     (void)connection_id;
-    (void)window_id;
+    LOG_TRACE("windowserver: window %u surface %u at %.0f,%.0f %.0fx%.0f", window_id, surface_id, rect.x, rect.y,
+              rect.w, rect.h);
     g_surface_bounds[surface_id & 255] = rect;
+    if (g_app == &studio) {
+        resize_studio_viewport(surface_id);
+    }
     return 0;
 }
 

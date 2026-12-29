@@ -1174,7 +1174,8 @@ static int64_t mac_sysctl(int *oid_value, unsigned namelen, void *result_buffer,
         int32_t pid = g_process_id;
         memcpy(process_info + 40, &pid, 4);
         process_info[36] = 2;
-        memcpy(process_info + 243, "RobloxPlayer", 13);
+        const char *slash = strrchr(g_mac_exe_path, '/');
+        snprintf((char *)process_info + 243, 17, "%s", slash ? slash + 1 : g_mac_exe_path);
         return return_bytes(result_buffer, oldlenp, process_info, sizeof process_info);
     }
     if (namelen >= 3 && oid_value[0] == 1 && oid_value[1] == 49) {

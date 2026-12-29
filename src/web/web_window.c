@@ -822,10 +822,15 @@ static void start_environment(void) {
     g_environment_state = 1;
     wchar_t local_app_data[MAX_PATH], profile_folder[MAX_PATH + 32], library_path[MAX_PATH + 64], data[MAX_PATH + 64];
     GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH);
-    swprintf(profile_folder, MAX_PATH + 32, L"%ls\\MacRoblox", local_app_data);
+    swprintf(profile_folder, MAX_PATH + 32, L"%ls\\%hs", local_app_data, g_app->profile);
     CreateDirectoryW(profile_folder, NULL);
     swprintf(library_path, MAX_PATH + 64, L"%ls\\WebView2Loader.dll", profile_folder);
-    swprintf(data, MAX_PATH + 64, L"%ls\\%ls", profile_folder, getenv("ROBLOX_BACKGROUND_TEST") ? L"web-test" : L"web");
+    if (g_app == &studio && is_background_test() && g_files_dir[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, g_files_dir, -1, data, MAX_PATH);
+        wcscat(data, L"\\web-test");
+    } else {
+        swprintf(data, MAX_PATH + 64, L"%ls\\%ls", profile_folder, is_background_test() ? L"web-test" : L"web");
+    }
     HRSRC resource = FindResourceW(NULL, MAKEINTRESOURCEW(105), (LPCWSTR)RT_RCDATA);
     DWORD length;
     if (resource) {

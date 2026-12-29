@@ -1,8 +1,6 @@
-# Assembly glue between macOS (System V) code and the loader.
     .intel_syntax noprefix
     .text
 
-# Reached from an unresolved-import thunk with r11 = import index.
     .globl missing_common
 missing_common:
     push rdi
@@ -115,8 +113,6 @@ syscallentry:
     mov rsp, [rsp + 0x20 + 0x98]
     ret
 
-# void enter_mac(uint64_t regs[8], uint64_t *host_rsp)   (Windows ABI)
-# regs: rip rsp rdi rsi rdx rcx r8 r9. Saves the Windows stack pointer for thread exit.
     .globl enter_mac
 enter_mac:
     mov [rdx], rsp

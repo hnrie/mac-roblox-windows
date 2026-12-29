@@ -1,6 +1,7 @@
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #define COBJMACROS
+#include "app.h"
 #include "modes.h"
 #include <objbase.h>
 #include <wincodec.h>
@@ -90,9 +91,7 @@ static int speeds(const wchar_t *logpath) {
     return count;
 }
 
-static int checkgame(HANDLE job, HANDLE process, const wchar_t *logpath) {
-    WaitForSingleObject(process, 30000);
-    HWND window = findgame(job);
+static int checkplayer(HWND window, const wchar_t *logpath) {
     RECT area = {0};
     int passed = check("game window", window && GetClientRect(window, &area) && area.right > 1 && area.bottom > 1);
     if (passed) {
@@ -113,6 +112,48 @@ static int checkgame(HANDLE job, HANDLE process, const wchar_t *logpath) {
         Sleep(200);
     }
     passed &= check("still drawing", speeds(logpath) > before);
+    return passed;
+}
+
+static int checkstudio(HWND window, const wchar_t *logpath) {
+    RECT bounds, before, after;
+    if (!check("Studio window", window && IsWindowVisible(window) && GetWindowRect(window, &bounds) &&
+                                    GetClientRect(window, &before) && before.right > 64 && before.bottom > 64)) {
+        return 0;
+    }
+    PostMessageW(window, WM_SETFOCUS, 0, 0);
+    int y = before.bottom / 2;
+    char released[64];
+    snprintf(released, sizeof released, "input: type 2 at 0,%d ", y);
+    click(window, 0, y);
+    int passed = check("Studio mouse input", waitfor(logpath, released, 5000));
+    if (!check("resize Studio",
+               SetWindowPos(window, NULL, 0, 0, bounds.right - bounds.left - 32, bounds.bottom - bounds.top - 32,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) &&
+                   GetClientRect(window, &after) && after.right != before.right && after.bottom != before.bottom)) {
+        return 0;
+    }
+    char painted[80];
+    snprintf(painted, sizeof painted, "studio: painted %ldx%ld", after.right, after.bottom);
+    passed &= check("Studio redraw at the requested size", waitfor(logpath, painted, 10000));
+    HWND sheet = FindWindowExW(window, NULL, L"macload-web", NULL);
+    if (sheet && IsWindowVisible(sheet)) {
+        Sleep(250);
+        RECT page;
+        int visible = GetWindowRect(sheet, &page);
+        if (visible) {
+            MapWindowPoints(NULL, window, (POINT *)&page, 2);
+        }
+        passed &= check("Studio web view fits", visible && !IsRectEmpty(&page) && page.left >= 0 && page.top >= 0 &&
+                                                    page.right <= after.right && page.bottom <= after.bottom);
+    }
+    return passed;
+}
+
+static int checkwindow(HANDLE job, HANDLE process, const wchar_t *logpath) {
+    WaitForSingleObject(process, 30000);
+    HWND window = findgame(job);
+    int passed = g_app == &studio ? checkstudio(window, logpath) : checkplayer(window, logpath);
     passed &= check("still running", WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
     char *log = readlog(logpath);
     passed &= check("no crash", !strstr(log, "process crashed") && !strstr(log, "FATAL: "));
@@ -121,10 +162,12 @@ static int checkgame(HANDLE job, HANDLE process, const wchar_t *logpath) {
 }
 
 static int grab(const char *path, HWND window) {
-    wchar_t wide[1028];
-    widepath(path, wide);
     RECT area = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)}, bounds;
-    if (window) {
+    if (g_app == &studio) {
+        if (!window || !GetClientRect(window, &area) || IsRectEmpty(&area)) {
+            return 0;
+        }
+    } else if (window) {
         SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         Sleep(2000);
         if (GetWindowRect(window, &bounds)) {
@@ -137,11 +180,27 @@ static int grab(const char *path, HWND window) {
     HDC screen = GetDC(NULL), memory = CreateCompatibleDC(screen);
     HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
     HGDIOBJ old = SelectObject(memory, bitmap);
-    int copied = bitmap && BitBlt(memory, 0, 0, w, h, screen, area.left, area.top, SRCCOPY | CAPTUREBLT);
+    int copied =
+        bitmap && (g_app == &studio ? PrintWindow(window, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
+                                    : BitBlt(memory, 0, 0, w, h, screen, area.left, area.top, SRCCOPY | CAPTUREBLT));
     GdiFlush();
+    int varied = 0;
     for (int i = 0; copied && i < w * h; i++) {
         pixels[i] |= 0xFF000000u;
+        varied |= pixels[i] != pixels[0];
     }
+    if (g_app == &studio) {
+        copied = check("nonblank Studio client", copied && varied);
+    }
+    if (!path || !copied) {
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(NULL, screen);
+        return copied;
+    }
+    wchar_t wide[1028];
+    widepath(path, wide);
     HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IWICImagingFactory *factory = NULL;
     IWICStream *stream = NULL;
@@ -238,11 +297,11 @@ static void removetree(const wchar_t *path) {
     RemoveDirectoryW(path);
 }
 
-int selftest(const char *program, const char *screenshot) {
+int selftest(const char *program, const char *screenshot, int install_studio) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    wchar_t local[MAX_PATH] = L"", temp[MAX_PATH] = L"", folder[MAX_PATH], logpath[MAX_PATH], app[1028], command[1032];
+    wchar_t local[MAX_PATH] = L"", temp[MAX_PATH] = L"", folder[MAX_PATH], logpath[MAX_PATH], app[1028], command[1050];
     GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    swprintf(logpath, MAX_PATH, L"%ls\\MacRoblox\\macload.log", local);
+    swprintf(logpath, MAX_PATH, L"%ls\\%hs\\macload.log", local, g_app->profile);
     if (!DeleteFileW(logpath) && GetFileAttributesW(logpath) != INVALID_FILE_ATTRIBUTES) {
         check("remove the old log (is another copy running?)", 0);
         return 1;
@@ -255,10 +314,14 @@ int selftest(const char *program, const char *screenshot) {
     }
     SetEnvironmentVariableW(L"ROBLOX_BACKGROUND_TEST", L"1");
     SetEnvironmentVariableW(L"ROBLOX_WINDOW_TITLE", L"RobloxTest");
-    SetEnvironmentVariableW(L"ROBLOX_NO_UPDATE", L"1");
+    if (install_studio) {
+        SetEnvironmentVariableW(L"ROBLOX_UPDATE_IN_TESTS", L"1");
+    } else {
+        SetEnvironmentVariableW(L"ROBLOX_NO_UPDATE", L"1");
+    }
     SetEnvironmentVariableW(L"ROBLOX_FILES_FOLDER", folder);
     widepath(program, app);
-    swprintf(command, 1032, L"\"%ls\"", app);
+    swprintf(command, 1050, L"\"%ls\"%ls", app, install_studio ? L" --studio" : L"");
     HANDLE job = CreateJobObjectW(NULL, NULL);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {
         .BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
@@ -277,13 +340,15 @@ int selftest(const char *program, const char *screenshot) {
         while (!gone && !shown && !fatal && GetTickCount64() < end) {
             gone = WaitForSingleObject(process.hProcess, 500) == WAIT_OBJECT_0;
             char *log = readlog(logpath);
-            shown = strstr(log, "first frame") != NULL;
+            shown = strstr(log, g_app->first_frame) != NULL;
             fatal = strstr(log, "FATAL: ") != NULL;
             free(log);
         }
-        passed = check("first frame", shown) && checkgame(job, process.hProcess, logpath);
+        passed = check("first frame", shown) && checkwindow(job, process.hProcess, logpath);
     }
-    if (screenshot && !grab(screenshot, findgame(job))) {
+    if (g_app == &studio) {
+        passed &= grab(screenshot, findgame(job));
+    } else if (screenshot && !grab(screenshot, findgame(job))) {
         puts("no screenshot");
     }
     DWORD code;

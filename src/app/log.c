@@ -50,15 +50,15 @@ _Noreturn void stop_with_error(const char *format, ...) {
     if (testing && !g_log_file) {
         char path[MAX_PATH * 2], local[MAX_PATH] = "";
         GetEnvironmentVariableA("LOCALAPPDATA", local, sizeof local);
-        snprintf(path, sizeof path, "%s\\MacRoblox", local);
+        snprintf(path, sizeof path, "%s\\%s", local, g_app->profile);
         CreateDirectoryA(path, NULL);
-        snprintf(path, sizeof path, "%s\\MacRoblox\\macload.log", local);
+        snprintf(path, sizeof path, "%s\\%s\\macload.log", local, g_app->profile);
         open_log_file(path);
     }
     write_log(LEVEL_ERROR, "FATAL: %s", text);
     fflush(stderr);
     if (g_quiet && !testing) {
-        MessageBoxA(NULL, text, "Roblox could not start", MB_ICONERROR);
+        MessageBoxA(NULL, text, g_app->name, MB_ICONERROR);
     }
     ExitProcess(3);
 }
