@@ -2441,7 +2441,15 @@ void install_screen_hooks(void) {
         (uint64_t)"q@:");
 }
 
-static uint64_t real_next_event, real_toggle_fullscreen;
+static uint64_t real_next_event, real_toggle_fullscreen, real_constrain_frame;
+
+static MAC NSRect hook_constrain_frame(uint64_t self, uint64_t sel, NSRect frame, uint64_t screen) {
+    // Windows already accounted for its taskbar and window borders.
+    if (self == g_mac_window && g_resizing_from_windows) {
+        return frame;
+    }
+    return ((MAC NSRect(*)(uint64_t, uint64_t, NSRect, uint64_t))real_constrain_frame)(self, sel, frame, screen);
+}
 
 static MAC void hook_toggle_fullscreen(uint64_t self, uint64_t sel, uint64_t sender) {
     if (self == g_mac_window && g_game_window) {
@@ -2486,6 +2494,9 @@ static void install_event_hooks(void) {
     if (g_app == &player) {
         real_toggle_fullscreen = ((MacFunction4)replace_method)(objc_class("NSWindow"), objc_selector("toggleFullScreen:"),
                                                                (uint64_t)hook_toggle_fullscreen, (uint64_t)"v@:@");
+        real_constrain_frame = ((MacFunction4)replace_method)(
+            objc_class("NSWindow"), objc_selector("constrainFrameRect:toScreen:"), (uint64_t)hook_constrain_frame,
+            (uint64_t)"{CGRect=dddd}@:{CGRect=dddd}@");
     }
     real_delta_x = ((MacFunction4)replace_method)(event_class, objc_selector("deltaX"), (uint64_t)hook_event_delta_x,
                                                   (uint64_t)"d@:");
