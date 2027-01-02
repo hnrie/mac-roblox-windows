@@ -64,6 +64,8 @@ static int g_resizing_from_windows;
 static uint32_t g_input_number;
 static int g_input_height;
 #define WM_FIT_TO_APP (WM_APP + 2)
+#define WM_TOGGLE_FULLSCREEN (WM_APP + 12)
+static int g_fullscreen;
 
 static uint64_t get_mac_app(void) {
     static uint64_t app_variable;
@@ -852,6 +854,44 @@ static void move_pointer_for_app(HWND window, int x, int y) {
     }
 }
 
+static void set_fullscreen(HWND window, int fullscreen) {
+    static WINDOWPLACEMENT placement = {.length = sizeof placement};
+    static DWORD windowed_style;
+    UINT flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER;
+    if (fullscreen) {
+        MONITORINFO monitor = {.cbSize = sizeof monitor};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            return;
+        }
+        if (!g_fullscreen) {
+            if (!GetWindowPlacement(window, &placement)) {
+                return;
+            }
+            windowed_style = GetWindowLongW(window, GWL_STYLE);
+            DWORD style = (windowed_style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP;
+            if (!SetWindowLongW(window, GWL_STYLE, style)) {
+                return;
+            }
+            g_fullscreen = 1;
+        }
+        RECT rect = monitor.rcMonitor;
+        if (!SetWindowPos(window, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags)) {
+            set_fullscreen(window, 0);
+            return;
+        }
+    } else {
+        SetWindowLongW(window, GWL_STYLE, windowed_style & ~WS_MAXIMIZE);
+        SetWindowPlacement(window, &placement);
+        SetWindowPos(window, NULL, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+        g_fullscreen = 0;
+    }
+    g_last_x = -1;
+    g_carried_x = g_carried_y = 0;
+    if (g_is_locked_here) {
+        move_pointer_for_app(window, g_client_width / 2, g_client_height / 2);
+    }
+}
+
 static void on_raw_mouse_input(HRAWINPUT handle) {
     static int lastx, lasty;
     RAWINPUT raw_input;
@@ -1082,8 +1122,22 @@ static LRESULT window_input(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             ValidateRect(window, NULL);
             return 0;
         case WM_FIT_TO_APP:
-            fit_window_to_app(window, (int)wparam, (int)lparam);
+            if (!g_fullscreen) {
+                fit_window_to_app(window, (int)wparam, (int)lparam);
+            }
             return 0;
+        case WM_TOGGLE_FULLSCREEN:
+            if (g_app == &player) {
+                set_fullscreen(window, !g_fullscreen);
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            if (g_fullscreen && !IsIconic(window)) {
+                set_fullscreen(window, 1);
+                return 0;
+            }
+            break;
         case WM_SIZE:
             if (wparam != SIZE_MINIMIZED) {
                 on_window_resized(LOWORD(lparam), HIWORD(lparam));
@@ -1147,6 +1201,18 @@ static LRESULT window_input(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         case WM_SYSKEYUP:
             if (wparam == VK_F4 && message == WM_SYSKEYDOWN) {
                 break;
+            }
+            if (g_app == &player && (wparam == VK_F11 || wparam == VK_RETURN)) {
+                if (message == WM_KEYUP || message == WM_SYSKEYUP || (HIWORD(lparam) & KF_REPEAT)) {
+                    if (!g_keys_down[mac_key_from_windows((int)wparam)]) {
+                        return 0;
+                    }
+                } else if (GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_SHIFT) >= 0 &&
+                           ((wparam == VK_F11 && message == WM_KEYDOWN) ||
+                            (wparam == VK_RETURN && (HIWORD(lparam) & KF_ALTDOWN)))) {
+                    set_fullscreen(window, !g_fullscreen);
+                    return 0;
+                }
             }
             on_key(message == WM_KEYUP || message == WM_SYSKEYUP, wparam, lparam);
             return 0;
@@ -2375,7 +2441,15 @@ void install_screen_hooks(void) {
         (uint64_t)"q@:");
 }
 
-static uint64_t real_next_event;
+static uint64_t real_next_event, real_toggle_fullscreen;
+
+static MAC void hook_toggle_fullscreen(uint64_t self, uint64_t sel, uint64_t sender) {
+    if (self == g_mac_window && g_game_window) {
+        PostMessageW(g_game_window, WM_TOGGLE_FULLSCREEN, 0, 0);
+    } else {
+        ((MacFunction3)real_toggle_fullscreen)(self, sel, sender);
+    }
+}
 
 static MAC uint64_t hook_next_event(uint64_t self, uint64_t sel, uint64_t mask, uint64_t until, uint64_t mode,
                                     int dequeue) {
@@ -2409,6 +2483,10 @@ static void install_event_hooks(void) {
     }
     uint64_t replace_method = find_mac_function("/usr/lib/libobjc.A.dylib", "_class_replaceMethod"),
              event_class = objc_class("NSEvent");
+    if (g_app == &player) {
+        real_toggle_fullscreen = ((MacFunction4)replace_method)(objc_class("NSWindow"), objc_selector("toggleFullScreen:"),
+                                                               (uint64_t)hook_toggle_fullscreen, (uint64_t)"v@:@");
+    }
     real_delta_x = ((MacFunction4)replace_method)(event_class, objc_selector("deltaX"), (uint64_t)hook_event_delta_x,
                                                   (uint64_t)"d@:");
     real_delta_y = ((MacFunction4)replace_method)(event_class, objc_selector("deltaY"), (uint64_t)hook_event_delta_y,

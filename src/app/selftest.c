@@ -91,10 +91,38 @@ static int speeds(const wchar_t *logpath) {
     return count;
 }
 
-static int checkplayer(HWND window, const wchar_t *logpath) {
+static int grab(const char *path, HWND window);
+
+static int checkplayer(HWND window, const wchar_t *logpath, const char *screenshot) {
     RECT area = {0};
     int passed = check("game window", window && GetClientRect(window, &area) && area.right > 1 && area.bottom > 1);
     if (passed) {
+        MONITORINFO monitor = {.cbSize = sizeof monitor};
+        RECT before, after;
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) ||
+            !GetWindowRect(window, &before)) {
+            return check("window placement", 0);
+        }
+        SendMessageW(window, WM_KEYDOWN, VK_F11, 1);
+        SendMessageW(window, WM_KEYDOWN, VK_F11, MAKELPARAM(1, KF_REPEAT));
+        SendMessageW(window, WM_KEYUP, VK_F11, MAKELPARAM(1, KF_REPEAT | KF_UP));
+        GetClientRect(window, &area);
+        MapWindowPoints(window, NULL, (POINT *)&area, 2);
+        passed &= check("F11 fills the monitor", EqualRect(&area, &monitor.rcMonitor));
+        GetClientRect(window, &area);
+        char resized[96];
+        snprintf(resized, sizeof resized, "window: resized to %ldx%ld, macOS content is now %ldx%ld", area.right,
+                 area.bottom, area.right, area.bottom);
+        passed &= check("fullscreen content size", waitfor(logpath, resized, 5000));
+        if (screenshot) {
+            char path[1024];
+            const char *ext = strrchr(screenshot, '.');
+            snprintf(path, sizeof path, "%.*s-fullscreen.png", ext ? (int)(ext - screenshot) : (int)strlen(screenshot),
+                     screenshot);
+            if (!grab(path, window)) {
+                puts("no fullscreen screenshot");
+            }
+        }
         int right = area.right - 1, bottom = area.bottom - 1;
         int points[5][2] = {{right, bottom / 2}, {0, bottom / 2}, {right / 2, bottom}, {right, bottom}, {right / 2, 0}};
         PostMessageW(window, WM_SETFOCUS, 0, 0);
@@ -106,6 +134,9 @@ static int checkplayer(HWND window, const wchar_t *logpath) {
             click(window, x, y);
             passed &= check(name, waitfor(logpath, released, 3000));
         }
+        SendMessageW(window, WM_SYSKEYDOWN, VK_RETURN, MAKELPARAM(1, KF_ALTDOWN));
+        SendMessageW(window, WM_KEYUP, VK_RETURN, MAKELPARAM(1, KF_REPEAT | KF_UP));
+        passed &= check("Alt+Enter restores the window", GetWindowRect(window, &after) && EqualRect(&before, &after));
     }
     int before = speeds(logpath);
     for (ULONGLONG end = GetTickCount64() + 8000; speeds(logpath) <= before && GetTickCount64() < end;) {
@@ -150,10 +181,10 @@ static int checkstudio(HWND window, const wchar_t *logpath) {
     return passed;
 }
 
-static int checkwindow(HANDLE job, HANDLE process, const wchar_t *logpath) {
+static int checkwindow(HANDLE job, HANDLE process, const wchar_t *logpath, const char *screenshot) {
     WaitForSingleObject(process, 30000);
     HWND window = findgame(job);
-    int passed = g_app == &studio ? checkstudio(window, logpath) : checkplayer(window, logpath);
+    int passed = g_app == &studio ? checkstudio(window, logpath) : checkplayer(window, logpath, screenshot);
     passed &= check("still running", WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
     char *log = readlog(logpath);
     passed &= check("no crash", !strstr(log, "process crashed") && !strstr(log, "FATAL: "));
@@ -344,7 +375,7 @@ int selftest(const char *program, const char *screenshot, int install_studio) {
             fatal = strstr(log, "FATAL: ") != NULL;
             free(log);
         }
-        passed = check("first frame", shown) && checkwindow(job, process.hProcess, logpath);
+        passed = check("first frame", shown) && checkwindow(job, process.hProcess, logpath, screenshot);
     }
     if (g_app == &studio) {
         passed &= grab(screenshot, findgame(job));
